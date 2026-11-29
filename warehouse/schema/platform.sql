@@ -1066,12 +1066,21 @@ CREATE TABLE IF NOT EXISTS meta.alert_state (
 CREATE TABLE IF NOT EXISTS meta.alert_outbox (
     event_id            UUID PRIMARY KEY,
     alert_key           TEXT NOT NULL,
-    alert_type          TEXT NOT NULL,
-    event_type          TEXT NOT NULL CHECK (event_type IN ('ALERT_FIRING', 'ALERT_RESOLVED')),
-    severity            TEXT NOT NULL,
+    alert_type          TEXT NOT NULL CONSTRAINT chk_alert_outbox_alert_type CHECK (
+                            alert_type IN ('FRESHNESS', 'DEAD_LETTER', 'CONNECTOR_FAILED', 'TOMBSTONE_STUCK')
+                        ),
+    event_type          TEXT NOT NULL CONSTRAINT chk_alert_outbox_event_type CHECK (
+                            event_type IN ('ALERT_FIRING', 'ALERT_RESOLVED')
+                        ),
+    severity            TEXT NOT NULL CONSTRAINT chk_alert_outbox_severity CHECK (
+                            severity IN ('CRITICAL', 'WARNING')
+                        ),
     payload             JSONB NOT NULL,
-    status              TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'SENT')),
+    status              TEXT NOT NULL DEFAULT 'PENDING' CONSTRAINT chk_alert_outbox_status CHECK (
+                            status IN ('PENDING', 'CLAIMED', 'SENT', 'ABANDONED')
+                        ),
     attempts            INTEGER NOT NULL DEFAULT 0,
+    claimed_at          TIMESTAMPTZ,
     next_attempt_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_attempt_at     TIMESTAMPTZ,
     last_error          TEXT,
@@ -1079,25 +1088,80 @@ CREATE TABLE IF NOT EXISTS meta.alert_outbox (
     sent_at             TIMESTAMPTZ
 );
 
+ALTER TABLE meta.alert_outbox ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'meta.alert_outbox'::regclass
+          AND conname = 'chk_alert_outbox_status'
+    ) THEN
+        ALTER TABLE meta.alert_outbox DROP CONSTRAINT IF EXISTS alert_outbox_status_check;
+        ALTER TABLE meta.alert_outbox
+            ADD CONSTRAINT chk_alert_outbox_status
+            CHECK (status IN ('PENDING', 'CLAIMED', 'SENT', 'ABANDONED'));
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'meta.alert_outbox'::regclass
+          AND conname = 'chk_alert_outbox_alert_type'
+    ) THEN
+        ALTER TABLE meta.alert_outbox
+            ADD CONSTRAINT chk_alert_outbox_alert_type
+            CHECK (alert_type IN ('FRESHNESS', 'DEAD_LETTER', 'CONNECTOR_FAILED', 'TOMBSTONE_STUCK'));
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'meta.alert_outbox'::regclass
+          AND conname = 'chk_alert_outbox_event_type'
+    ) THEN
+        ALTER TABLE meta.alert_outbox DROP CONSTRAINT IF EXISTS alert_outbox_event_type_check;
+        ALTER TABLE meta.alert_outbox
+            ADD CONSTRAINT chk_alert_outbox_event_type
+            CHECK (event_type IN ('ALERT_FIRING', 'ALERT_RESOLVED'));
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'meta.alert_outbox'::regclass
+          AND conname = 'chk_alert_outbox_severity'
+    ) THEN
+        ALTER TABLE meta.alert_outbox
+            ADD CONSTRAINT chk_alert_outbox_severity
+            CHECK (severity IN ('CRITICAL', 'WARNING'));
+    END IF;
+END
+$$;
+
 CREATE INDEX IF NOT EXISTS idx_alert_outbox_pending
     ON meta.alert_outbox (next_attempt_at, created_at)
     WHERE status = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_alert_outbox_claimed
+    ON meta.alert_outbox (claimed_at)
+    WHERE status = 'CLAIMED';
 CREATE INDEX IF NOT EXISTS idx_alert_outbox_alert_key ON meta.alert_outbox (alert_key);
 
 CREATE OR REPLACE FUNCTION meta.purge_alert_history(p_retention_days INTEGER DEFAULT NULL)
 RETURNS JSONB
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = meta, pg_temp
 AS $$
 DECLARE
     v_days INTEGER;
     v_purged_outbox INTEGER;
     v_purged_state INTEGER;
 BEGIN
-    v_days := COALESCE(p_retention_days, 90);
+    v_days := GREATEST(COALESCE(p_retention_days, 90), 0);
 
     DELETE FROM meta.alert_outbox
-    WHERE status = 'SENT'
-      AND sent_at < NOW() - make_interval(days => v_days);
+    WHERE (
+        status = 'SENT'
+        AND COALESCE(sent_at, last_attempt_at, created_at) < NOW() - make_interval(days => v_days)
+    ) OR (
+        status = 'ABANDONED'
+        AND COALESCE(last_attempt_at, created_at) < NOW() - make_interval(days => v_days)
+    );
     GET DIAGNOSTICS v_purged_outbox = ROW_COUNT;
 
     DELETE FROM meta.alert_state s
@@ -1106,8 +1170,14 @@ BEGIN
       AND NOT EXISTS (
           SELECT 1
           FROM meta.alert_outbox o
-          WHERE o.alert_key = s.alert_key
-            AND o.status = 'PENDING'
+          WHERE o.status IN ('PENDING', 'CLAIMED')
+            AND (
+                o.alert_key = s.alert_key
+                OR (
+                    o.alert_key = 'group:' || s.alert_type
+                    AND o.created_at IN (s.first_fired_at, s.resolved_at)
+                )
+            )
       );
     GET DIAGNOSTICS v_purged_state = ROW_COUNT;
 
