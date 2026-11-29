@@ -50,18 +50,6 @@ public final class WarehousePreflightValidator {
             Map<ReplayIdentity, ReplayOutcome> predictedOutcomes,
             String sqlState) {
 
-        public BatchValidationResult(boolean passed, String reason, Collection<RoutedEvent> routedEvents) {
-            this(passed, reason, routedEvents, Map.of(), null);
-        }
-
-        public BatchValidationResult(
-                boolean passed,
-                String reason,
-                Collection<RoutedEvent> routedEvents,
-                Map<ReplayIdentity, ReplayOutcome> predictedOutcomes) {
-            this(passed, reason, routedEvents, predictedOutcomes, null);
-        }
-
         public BatchValidationResult {
             routedEvents = routedEvents == null ? List.of() : List.copyOf(routedEvents);
             predictedOutcomes = predictedOutcomes == null ? Map.of() : Map.copyOf(predictedOutcomes);
@@ -148,7 +136,7 @@ public final class WarehousePreflightValidator {
         Objects.requireNonNull(connection, "Database connection is required for warehouse preflight");
         Objects.requireNonNull(routedEvents, "RoutedEvents collection is required for warehouse preflight");
         if (routedEvents.isEmpty()) {
-            return new BatchValidationResult(true, null, List.of(), Map.of());
+            return new BatchValidationResult(true, null, List.of(), Map.of(), null);
         }
         try {
             BatchWriter.PreflightResult preflightResult = writer.preflight(connection, routedEvents);

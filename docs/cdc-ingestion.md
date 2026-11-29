@@ -798,7 +798,7 @@ docker compose --profile cdc exec sink java -cp /app/sink.jar org.apache.finerac
 
 | Option | Description |
 |---|---|
-| `--execute` | Perform live replay publishing to Kafka. Without this flag, `dlt-replay` performs non-destructive preflight only. |
+| `--execute` | Perform live replay publishing to Kafka. Without this flag, `dlt-replay` runs preflight validation only and rolls back database writes. |
 | `--reason=<reason>` | Replay only events matching this dead-letter reason (case-insensitive). |
 | `--source=<source-id>` | Replay only events belonging to this source ID. |
 | `--table=<table>` | Replay only events belonging to this logical table. |
@@ -824,8 +824,8 @@ The replay pipeline provides **effectively-once / idempotent replay processing**
 1. **Atomic PostgreSQL Claim:**
    When replaying, each event carries a logical `ReplayIdentity` (`replay_id`, `dlt_topic`, `dlt_partition`, `dlt_offset`). In `WarehouseWriter`, the receipt is claimed within the **same PostgreSQL transaction** as the staging and `meta.apply_staged_batch` warehouse mutations using the logical UUID as conflict key:
    ```sql
-   INSERT INTO meta.replay_ledger (replay_id, dlt_topic, dlt_partition, dlt_offset, source_id, table_name)
-   VALUES (?, ?, ?, ?, ?, ?)
+   INSERT INTO meta.replay_ledger (replay_id, dlt_topic, dlt_partition, dlt_offset, source_id, table_name, outcome)
+   VALUES (?, ?, ?, ?, ?, ?, 'CLAIMED')
    ON CONFLICT (replay_id) DO NOTHING
    RETURNING replay_id;
    ```
@@ -851,7 +851,7 @@ Before republishing events to Kafka, `dlt-replay` performs payload parsing, enve
 - Verifies Debezium JSON envelope syntax, structure, and required columns.
 - Enforces live ownership routing: records must be currently routed to `PROD` or `SHADOW`. Records routed to `HOLD`, `SKIP`, or `UNKNOWN_SOURCE` fail validation and are never published to Kafka, even if `--skip-preflight` is specified.
 - When preflight is enabled (default), candidate rows are staged and evaluated against actual warehouse write semantics via `meta.apply_staged_batch`.
-- Preflight executes inside a PostgreSQL transaction that is **unconditionally rolled back**.
+- Preflight executes inside a PostgreSQL transaction that is **unconditionally rolled back**. `meta.apply_staged_batch()` acquires the same table ownership locks during preflight, even though data writes are rolled back. Large preflights should therefore be avoided during cutover windows.
 - **Dry-run predicted warehouse outcomes**: When running in dry-run mode with preflight enabled, `dlt-replay` reports point-in-time predicted outcomes:
   ```text
   Predicted warehouse outcomes (point-in-time estimate; not committed):
@@ -868,10 +868,9 @@ Before republishing events to Kafka, `dlt-replay` performs payload parsing, enve
 - **Preflight connection lifecycle failure safety guarantee**: If transaction setup (reading or establishing initial `autoCommit=false`), transaction rollback, or autocommit restoration fails, a `PreflightRollbackException` is propagated immediately, the entire replay operation is aborted, and the database connection is closed/discarded rather than returned to the pool or reused. Ordinary warehouse validation rejections (e.g. data type mismatch or constraint violation where rollback and restoration succeed) remain per-record rejections.
 - *Note:* Preflight is a point-in-time check. When replayed events are subsequently consumed from Kafka, the sink independently rechecks ownership and enforces epoch fencing.
 
-#### 5. Database upgrade instructions
+#### 5. Replay ledger schema and permissions
 
-##### Fresh and existing installations
-The replay ledger table and role permissions are provisioned by `warehouse/schema/platform.sql`:
+The replay ledger table, indexes, and role permissions are provisioned by `warehouse/schema/platform.sql` and `docker/postgres-warehouse/initdb/002_create_warehouse_roles.sh`:
 ```sql
 CREATE TABLE IF NOT EXISTS meta.replay_ledger (
     replay_id UUID PRIMARY KEY,
@@ -880,16 +879,18 @@ CREATE TABLE IF NOT EXISTS meta.replay_ledger (
     dlt_offset BIGINT NOT NULL,
     source_id TEXT NOT NULL,
     table_name TEXT NOT NULL,
-    replayed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    outcome TEXT NOT NULL,
+    replayed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT chk_replay_outcome CHECK (outcome IN ('CLAIMED', 'APPLIED', 'SKIPPED_STALE', 'SKIPPED_SUPERSEDED'))
 );
 
--- Note: Existing warehouse installations reapply warehouse/schema/platform.sql as an administrator
--- to execute the idempotent migration, add missing columns, backfill legacy entries, and swap the primary key.
--- To grant ingestion engine permissions on existing installations:
-GRANT SELECT, INSERT ON meta.replay_ledger TO <warehouse_engine_user>;
-```
+CREATE INDEX IF NOT EXISTS replay_ledger_source_id_idx ON meta.replay_ledger (source_id);
+CREATE INDEX IF NOT EXISTS replay_ledger_dlt_coords_idx ON meta.replay_ledger (dlt_topic, dlt_partition, dlt_offset);
+CREATE INDEX IF NOT EXISTS replay_ledger_replayed_at_idx ON meta.replay_ledger (replayed_at);
 
-Existing warehouse installations apply regular schema updates via `warehouse/schema/platform.sql`, which automatically upgrades `meta.replay_ledger` from the legacy composite-primary-key schema if present, backfills RFC 4122 v3 UUIDs, and conditionally grants `SELECT, INSERT` permissions to `analytics_engine`.
+GRANT SELECT, INSERT ON meta.replay_ledger TO <warehouse_engine_user>;
+GRANT UPDATE (outcome) ON meta.replay_ledger TO <warehouse_engine_user>;
+```
 
 ---
 
@@ -983,5 +984,5 @@ docker exec fineract-bi-fineract-db psql -U root -d postgres -c "DROP DATABASE f
 - With PII exclusion on, both engines leave `date_of_birth` alone instead of overwriting it, so values loaded earlier stay until an administrator runs `SELECT meta.scrub_pii()`. `age_band` is then `Not collected`; set `FBI_EXCLUDE_PII=false` if age bands are needed, accepting that the date of birth then passes through Kafka, the dead-letter topic and `raw`.
 - `client_hash` is an HMAC whose key is generated inside the warehouse (`meta.pii_hash_key`). Only the control-plane group can read the key, so it never appears in SQL text, logs or dbt's `target/`, and dashboard users cannot reverse the hash. `meta.rotate_pii_hash_key()` (admin only) rotates it; run a full refresh afterwards.
 - No metrics server or alerting is bundled. Alert delivery to people is a follow-up.
-- Dead-letter inspection (`dlt-list`) and replay (`dlt-replay`) are supported with non-destructive warehouse preflight, partition-aware offset filtering, and durable PostgreSQL deduplication in `meta.replay_ledger`.
+- Dead-letter inspection (`dlt-list`) and replay (`dlt-replay`) are supported with rollback-based warehouse preflight, partition-aware offset filtering, and durable PostgreSQL deduplication in `meta.replay_ledger`.
 - CDC supports PostgreSQL sources only. MySQL and MariaDB Fineract sources are out of scope (the Python engine works with any PostgreSQL).

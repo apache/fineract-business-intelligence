@@ -71,80 +71,6 @@ public record DeadLetterRecord(
         key = key == null ? null : key.clone();
     }
 
-    public DeadLetterRecord(
-            String dltTopic,
-            int dltPartition,
-            long dltOffset,
-            String originalTopic,
-            int originalPartition,
-            long originalOffset,
-            String reason,
-            String message,
-            String table,
-            String sourceId,
-            boolean valueOmitted,
-            Integer valueBytes,
-            byte[] value) {
-        this(
-                dltTopic,
-                dltPartition,
-                dltOffset,
-                0L,
-                originalTopic,
-                originalPartition,
-                originalOffset,
-                reason,
-                message,
-                table,
-                sourceId,
-                valueOmitted,
-                valueBytes,
-                value,
-                null,
-                null,
-                null,
-                false,
-                null);
-    }
-
-    public DeadLetterRecord(
-            String dltTopic,
-            int dltPartition,
-            long dltOffset,
-            String originalTopic,
-            int originalPartition,
-            long originalOffset,
-            String reason,
-            String message,
-            String table,
-            String sourceId,
-            boolean valueOmitted,
-            Integer valueBytes,
-            byte[] value,
-            byte[] key,
-            ReplayIdentity replayIdentityHeader) {
-        this(
-                dltTopic,
-                dltPartition,
-                dltOffset,
-                0L,
-                originalTopic,
-                originalPartition,
-                originalOffset,
-                reason,
-                message,
-                table,
-                sourceId,
-                valueOmitted,
-                valueBytes,
-                value,
-                key,
-                null,
-                replayIdentityHeader,
-                false,
-                null);
-    }
-
     @Override
     public byte[] value() {
         return value == null ? null : value.clone();
@@ -157,49 +83,6 @@ public record DeadLetterRecord(
 
     public boolean payloadAvailable() {
         return !valueOmitted && value != null;
-    }
-
-    public DeadLetterRecord(
-            String dltTopic,
-            int dltPartition,
-            long dltOffset,
-            long dltTimestamp,
-            String originalTopic,
-            int originalPartition,
-            long originalOffset,
-            String reason,
-            String message,
-            String table,
-            String sourceId,
-            boolean valueOmitted,
-            Integer valueBytes,
-            byte[] value,
-            byte[] key,
-            UUID dltId,
-            ReplayIdentity replayIdentityHeader,
-            boolean hasInvalidReplayIdentity,
-            String replayIdentityError) {
-        this(
-                dltTopic,
-                dltPartition,
-                dltOffset,
-                dltTimestamp,
-                originalTopic,
-                originalPartition,
-                originalOffset,
-                reason,
-                message,
-                table,
-                sourceId,
-                valueOmitted,
-                valueBytes,
-                value,
-                key,
-                dltId,
-                replayIdentityHeader,
-                false,
-                hasInvalidReplayIdentity,
-                replayIdentityError);
     }
 
     public boolean hasKnownTable() {

@@ -145,10 +145,6 @@ public final class DeadLetterListCommand {
         return values;
     }
 
-    public static void run(SinkConfig config, Contract contract) throws Exception {
-        run(config, contract, new String[0]);
-    }
-
     public static void run(SinkConfig config, Contract contract, String[] args) throws Exception {
         run(config, contract, args, System.out, null, null);
     }
@@ -322,23 +318,6 @@ public final class DeadLetterListCommand {
                 }
             }
         }
-    }
-
-    static void render(
-            String topic,
-            DeadLetterReader.ScanResult scan,
-            List<DeadLetterSummary.Group> groups,
-            PrintStream out) {
-        render(topic, scan, groups, 0L, null, out);
-    }
-
-    static void render(
-            String topic,
-            DeadLetterReader.ScanResult scan,
-            List<DeadLetterSummary.Group> groups,
-            long invalidReplayRecordCount,
-            PrintStream out) {
-        render(topic, scan, groups, invalidReplayRecordCount, null, out);
     }
 
     static void render(

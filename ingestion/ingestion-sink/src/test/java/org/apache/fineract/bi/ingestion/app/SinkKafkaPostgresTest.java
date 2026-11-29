@@ -548,7 +548,7 @@ public class SinkKafkaPostgresTest {
     public void concurrentDuplicateReplaysDeduplicateAtDatabaseLevel() throws Exception {
         long epoch = scalar("SELECT epoch FROM meta.ingestion_ownership WHERE source_id = '" + SOURCE + "' AND table_name = '" + TABLE + "'");
         Route route = new Route(Route.Target.PROD, epoch, "tenant-a", 0, null);
-        ReplayIdentity replayId = new ReplayIdentity(DLT, 0, 6666L);
+        ReplayIdentity replayId = new ReplayIdentity(UUID.randomUUID(), DLT, 0, 6666L);
         WarehouseWriter writer = new WarehouseWriter(contract, "KAFKA");
 
         ChangeEvent event = new ChangeEvent(
@@ -582,7 +582,7 @@ public class SinkKafkaPostgresTest {
     @Test(dependsOnMethods = "concurrentDuplicateReplaysDeduplicateAtDatabaseLevel")
     public void sequentialDuplicateReplayAdvancesKafkaOffsetsWithoutDoubleApplying() throws Exception {
         long eventId = 77777L;
-        ReplayIdentity replayId = new ReplayIdentity(DLT, 0, 7777L);
+        ReplayIdentity replayId = new ReplayIdentity(UUID.randomUUID(), DLT, 0, 7777L);
 
         try (Running sink = new Running("g-seq-replay", "w-seq", true)) {
             ProducerRecord<byte[], byte[]> pr1 = new ProducerRecord<>(TOPIC, 0, null, event(eventId).getBytes(StandardCharsets.UTF_8));
@@ -618,7 +618,7 @@ public class SinkKafkaPostgresTest {
             assertThat(new String(dlt1.headers().lastHeader("fbi.source.partition").value(), StandardCharsets.UTF_8)).isEqualTo("1");
             assertThat(ReplayIdentityHeaders.read(dlt1.headers())).isEmpty();
 
-            ReplayIdentity replayId = new ReplayIdentity(DLT, dlt1.partition(), dlt1.offset());
+            ReplayIdentity replayId = DeadLetterRecord.parse(dlt1, contract).replayIdentity();
 
             ProducerRecord<byte[], byte[]> pr2 = new ProducerRecord<>(TOPIC, 1, key, "{not_valid_json_cycle_2".getBytes(StandardCharsets.UTF_8));
             ReplayIdentityHeaders.add(pr2.headers(), replayId);

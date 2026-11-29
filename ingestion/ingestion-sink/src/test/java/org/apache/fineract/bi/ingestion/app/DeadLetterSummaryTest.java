@@ -1,4 +1,3 @@
-
 /*
  * Licensed to the Apache Software Foundation (ASF) under one
  * or more contributor license agreements.  See the NOTICE file
@@ -126,36 +125,36 @@ public class DeadLetterSummaryTest {
     }
 
     @Test
-public void countsOmittedPayloadsWithoutTreatingThemAsAvailable() {
-    DeadLetterRecord available =
-            record(0, 10, 0, 100, "WAREHOUSE_REJECTED", "bank-a", false);
+    public void countsOmittedPayloadsWithoutTreatingThemAsAvailable() {
+        DeadLetterRecord available =
+                record(0, 10, 0, 100, "WAREHOUSE_REJECTED", "bank-a", false);
 
-    DeadLetterRecord omitted =
-            record(0, 11, 0, 101, "WAREHOUSE_REJECTED", "bank-a", true);
+        DeadLetterRecord omitted =
+                record(0, 11, 0, 101, "WAREHOUSE_REJECTED", "bank-a", true);
 
-    List<DeadLetterSummary.Group> groups =
-            DeadLetterSummary.summarize(List.of(available, omitted));
+        List<DeadLetterSummary.Group> groups =
+                DeadLetterSummary.summarize(List.of(available, omitted));
 
-    assertThat(groups).hasSize(2);
+        assertThat(groups).hasSize(2);
 
-    DeadLetterSummary.Group bankA = groups.stream()
-            .filter(g -> g.key().sourceId().equals("bank-a"))
-            .findFirst()
-            .orElseThrow();
+        DeadLetterSummary.Group bankA = groups.stream()
+                .filter(g -> g.key().sourceId().equals("bank-a"))
+                .findFirst()
+                .orElseThrow();
 
-    assertThat(bankA.count()).isEqualTo(1);
-    assertThat(bankA.payloadAvailable()).isEqualTo(1);
-    assertThat(bankA.omittedPayloads()).isZero();
+        assertThat(bankA.count()).isEqualTo(1);
+        assertThat(bankA.payloadAvailable()).isEqualTo(1);
+        assertThat(bankA.omittedPayloads()).isZero();
 
-    DeadLetterSummary.Group unknown = groups.stream()
-            .filter(g -> g.key().sourceId().equals(DeadLetterSummary.UNKNOWN_SOURCE))
-            .findFirst()
-            .orElseThrow();
+        DeadLetterSummary.Group unknown = groups.stream()
+                .filter(g -> g.key().sourceId().equals(DeadLetterSummary.UNKNOWN_SOURCE))
+                .findFirst()
+                .orElseThrow();
 
-    assertThat(unknown.count()).isEqualTo(1);
-    assertThat(unknown.payloadAvailable()).isZero();
-    assertThat(unknown.omittedPayloads()).isEqualTo(1);
-}
+        assertThat(unknown.count()).isEqualTo(1);
+        assertThat(unknown.payloadAvailable()).isZero();
+        assertThat(unknown.omittedPayloads()).isEqualTo(1);
+    }
 
     @Test
     public void groupsMalformedPayloadsUnderUnknownSource() {

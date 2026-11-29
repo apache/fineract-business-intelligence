@@ -486,7 +486,7 @@ public final class DeadLetterReplayCommand {
             });
         }
 
-        processMatchedRecords(scan, matched, contract, filter, dryRun, skipPreflight,
+        processMatchedRecords(scan, matched, contract, dryRun, skipPreflight,
                 conn, ownership, preflightValidator, producer, out);
     }
 
@@ -494,7 +494,6 @@ public final class DeadLetterReplayCommand {
             DeadLetterReader.ScanResult scan,
             List<DeadLetterRecord> matched,
             Contract contract,
-            ReplayFilter filter,
             boolean dryRun,
             boolean skipPreflight,
             Connection conn,
@@ -739,10 +738,10 @@ public final class DeadLetterReplayCommand {
             publicationFailureCause = firstFailureCause.get();
         }
 
-        renderReport(scan, filter, dryRun, skipPreflight, matched, rejectedPayloads,
+        renderReport(scan, dryRun, skipPreflight, rejectedPayloads,
                 invalidReplayHeaders, alreadyCompleted, alreadyCompletedOutcomes,
                 preflightFailed, preflightInconclusive, readyToReplay, publication,
-                publication.failureReasons(), ledgerCheckStatus, flushError, predictedOutcomes, out);
+                ledgerCheckStatus, flushError, predictedOutcomes, out);
 
         if (!dryRun && (publication.failedCount() > 0 || flushError != null)) {
             String message;
@@ -806,27 +805,7 @@ public final class DeadLetterReplayCommand {
 
             List<List<Candidate>> entityUnits = new ArrayList<>(entityMap.values());
             if (groups.size() == 1) {
-                if (entityUnits.size() == 1) {
-                    List<Candidate> singleUnit = entityUnits.get(0);
-                    if (singleUnit.size() == 1) {
-                        Candidate c = singleUnit.get(0);
-                        state.markIndividuallyInvalid(c.index(), initialReason);
-                    } else {
-                        for (Candidate c : singleUnit) {
-                            state.markInconclusive(c.index(),
-                                    "Warehouse validation inconclusive: multi-record entity unit failed validation and individual attribution is unsafe ("
-                                            + initialReason + ")");
-                        }
-                    }
-                } else {
-                    int mid = entityUnits.size() / 2;
-                    List<List<Candidate>> left = entityUnits.subList(0, mid);
-                    List<List<Candidate>> right = entityUnits.subList(mid, entityUnits.size());
-                    bisectEntitySlice(conn, validator, left, state);
-                    if (!state.isAborted()) {
-                        bisectEntitySlice(conn, validator, right, state);
-                    }
-                }
+                splitOrAttribute(conn, validator, entityUnits, initialReason, state);
             } else {
                 bisectEntitySlice(conn, validator, entityUnits, state);
             }
@@ -857,26 +836,34 @@ public final class DeadLetterReplayCommand {
             }
         } else if (!sliceResult.isRecordLevelError()) {
             state.abort(sliceResult.reason());
-        } else if (entityUnits.size() == 1) {
+        } else {
+            splitOrAttribute(conn, validator, entityUnits, sliceResult.reason(), state);
+        }
+    }
+
+    private static void splitOrAttribute(
+            Connection conn,
+            WarehousePreflightValidator validator,
+            List<List<Candidate>> entityUnits,
+            String reason,
+            IsolationState state) throws SQLException {
+        if (entityUnits.size() == 1) {
             List<Candidate> singleUnit = entityUnits.get(0);
             if (singleUnit.size() == 1) {
-                Candidate c = singleUnit.get(0);
-                state.markIndividuallyInvalid(c.index(), sliceResult.reason());
+                state.markIndividuallyInvalid(singleUnit.get(0).index(), reason);
             } else {
                 for (Candidate c : singleUnit) {
                     state.markInconclusive(c.index(),
                             "Warehouse validation inconclusive: multi-record entity unit failed validation and individual attribution is unsafe ("
-                                    + sliceResult.reason() + ")");
+                                    + reason + ")");
                 }
             }
-        } else {
-            int mid = entityUnits.size() / 2;
-            List<List<Candidate>> left = entityUnits.subList(0, mid);
-            List<List<Candidate>> right = entityUnits.subList(mid, entityUnits.size());
-            bisectEntitySlice(conn, validator, left, state);
-            if (!state.isAborted()) {
-                bisectEntitySlice(conn, validator, right, state);
-            }
+            return;
+        }
+        int mid = entityUnits.size() / 2;
+        bisectEntitySlice(conn, validator, entityUnits.subList(0, mid), state);
+        if (!state.isAborted()) {
+            bisectEntitySlice(conn, validator, entityUnits.subList(mid, entityUnits.size()), state);
         }
     }
 
@@ -898,14 +885,6 @@ public final class DeadLetterReplayCommand {
                     ? Collections.unmodifiableMap(new LinkedHashMap<>(failureReasons))
                     : Map.of();
         }
-
-        public PublicationSnapshot(int acknowledgedCount, int failedCount, int pendingCallbacks) {
-            this(acknowledgedCount, failedCount, pendingCallbacks, Map.of());
-        }
-
-        public PublicationSnapshot(int acknowledgedCount, int failedCount) {
-            this(acknowledgedCount, failedCount, 0, Map.of());
-        }
     }
 
     public static class ReplayPublicationException extends IllegalStateException {
@@ -917,14 +896,6 @@ public final class DeadLetterReplayCommand {
                 PublicationSnapshot publication) {
             super(message, cause);
             this.publication = publication != null ? publication : new PublicationSnapshot(0, 0, 0, Map.of());
-        }
-
-        public ReplayPublicationException(
-                String message,
-                Throwable cause,
-                int acknowledgedCount,
-                int failedCount) {
-            this(message, cause, new PublicationSnapshot(acknowledgedCount, failedCount, 0, Map.of()));
         }
 
         public int acknowledgedCount() {
@@ -948,10 +919,8 @@ public final class DeadLetterReplayCommand {
 
     static void renderReport(
             DeadLetterReader.ScanResult scan,
-            ReplayFilter filter,
             boolean dryRun,
             boolean skipPreflight,
-            List<DeadLetterRecord> matched,
             List<DeadLetterRecord> rejectedPayloads,
             List<DeadLetterRecord> invalidReplayHeaders,
             List<DeadLetterRecord> alreadyCompleted,
@@ -960,7 +929,6 @@ public final class DeadLetterReplayCommand {
             List<DeadLetterRecord> preflightInconclusive,
             List<DeadLetterRecord> readyToReplay,
             PublicationSnapshot publication,
-            Map<DeadLetterRecord, String> failureReasons,
             LedgerCheckStatus ledgerCheckStatus,
             Throwable flushError,
             Map<ReplayIdentity, ReplayOutcome> predictedOutcomes,
@@ -1074,9 +1042,8 @@ public final class DeadLetterReplayCommand {
         }
         out.println();
 
-        Map<DeadLetterRecord, String> reportedFailureReasons = publication != null && publication.failureReasons() != null && (!publication.failureReasons().isEmpty() || failureReasons == null || failureReasons.isEmpty())
-                ? publication.failureReasons()
-                : failureReasons;
+        Map<DeadLetterRecord, String> reportedFailureReasons =
+                publication != null ? publication.failureReasons() : Map.of();
 
         if (reportedFailureReasons != null && !reportedFailureReasons.isEmpty()) {
             out.println("Rejected / Failed records:");

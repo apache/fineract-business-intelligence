@@ -79,7 +79,6 @@ public class DeadLetterReaderTest {
             assertThat(result.recordsScanned()).isZero();
             assertThat(result.recordsMatched()).isZero();
             assertThat(result.bytesScanned()).isZero();
-            assertThat(result.recordsRead()).isZero();
             assertThat(result.partitions()).isEmpty();
             assertThat(result.stopReason()).isEqualTo(DeadLetterReader.StopReason.COMPLETED);
         }
@@ -118,7 +117,6 @@ public class DeadLetterReaderTest {
                 return new DeadLetterReader.VisitResult(true, false);
             });
 
-            assertThat(result.recordsRead()).isEqualTo(3);
             assertThat(result.recordsScanned()).isEqualTo(3);
             assertThat(result.recordsMatched()).isEqualTo(3);
             assertThat(result.bytesScanned()).isPositive();

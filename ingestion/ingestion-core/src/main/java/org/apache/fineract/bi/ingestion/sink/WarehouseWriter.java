@@ -75,33 +75,11 @@ public final class WarehouseWriter implements BatchWriter {
         c.setAutoCommit(false);
         try {
             Set<ReplayIdentity> claimed = claimReplays(c, events);
-
-            Map<String, List<RoutedEvent>> byTable = new TreeMap<>();
-            Set<ReplayIdentity> batchSeen = new HashSet<>();
-            for (RoutedEvent e : events) {
-                if (e.isReplay()) {
-                    ReplayIdentity id = e.replayIdentity();
-                    if (!claimed.contains(id) || !batchSeen.add(id)) {
-                        continue;
-                    }
-                }
-                byTable.computeIfAbsent(e.event().table(), k -> new ArrayList<>()).add(e);
-            }
+            Map<String, List<RoutedEvent>> byTable = groupForStaging(events, claimed);
 
             verifySkips(c, skips);
             List<Applied> applied = stageAndApply(c, byTable);
-
-            Map<ReplayIdentity, ReplayOutcome> replayOutcomes = new LinkedHashMap<>();
-            if (!claimed.isEmpty()) {
-                replayOutcomes = findCompletedReplayOutcomes(c, claimed);
-                for (ReplayIdentity id : claimed) {
-                    ReplayOutcome outcome = replayOutcomes.get(id);
-                    if (outcome == null || outcome == ReplayOutcome.CLAIMED) {
-                        throw new IllegalStateException("Replay identity " + id.replayId()
-                                + " did not receive a terminal outcome (outcome=" + outcome + ")");
-                    }
-                }
-            }
+            Map<ReplayIdentity, ReplayOutcome> replayOutcomes = resolveTerminalOutcomes(c, claimed, "outcome");
 
             if (!offsets.isEmpty()) {
                 try (PreparedStatement ps = c.prepareStatement(UPSERT_OFFSET)) {
@@ -186,33 +164,10 @@ public final class WarehouseWriter implements BatchWriter {
         Exception validationFailure = null;
         try {
             Set<ReplayIdentity> claimed = claimReplays(c, events);
-
-            Map<String, List<RoutedEvent>> byTable = new TreeMap<>();
-            Set<ReplayIdentity> batchSeen = new HashSet<>();
-            for (RoutedEvent e : events) {
-                if (e != null && e.isReplay()) {
-                    ReplayIdentity id = e.replayIdentity();
-                    if (!claimed.contains(id) || !batchSeen.add(id)) {
-                        continue;
-                    }
-                }
-                if (e != null) {
-                    byTable.computeIfAbsent(e.event().table(), k -> new ArrayList<>()).add(e);
-                }
-            }
+            Map<String, List<RoutedEvent>> byTable = groupForStaging(events, claimed);
 
             result = stageAndApply(c, byTable);
-
-            if (!claimed.isEmpty()) {
-                predictedOutcomes = findCompletedReplayOutcomes(c, claimed);
-                for (ReplayIdentity id : claimed) {
-                    ReplayOutcome outcome = predictedOutcomes.get(id);
-                    if (outcome == null || outcome == ReplayOutcome.CLAIMED) {
-                        throw new IllegalStateException("Replay identity " + id.replayId()
-                                + " did not receive a terminal predicted outcome (outcome=" + outcome + ")");
-                    }
-                }
-            }
+            predictedOutcomes = resolveTerminalOutcomes(c, claimed, "predicted outcome");
         } catch (IOException e) {
             validationFailure = new SQLException("COPY stream failed during preflight", "08006", e);
         } catch (Exception e) {
@@ -250,6 +205,44 @@ public final class WarehouseWriter implements BatchWriter {
         }
 
         return new PreflightResult(result != null ? result : List.of(), predictedOutcomes);
+    }
+
+    private static Map<String, List<RoutedEvent>> groupForStaging(
+            Collection<RoutedEvent> events,
+            Set<ReplayIdentity> claimed) {
+        Map<String, List<RoutedEvent>> byTable = new TreeMap<>();
+        Set<ReplayIdentity> batchSeen = new HashSet<>();
+        for (RoutedEvent e : events) {
+            if (e == null) {
+                continue;
+            }
+            if (e.isReplay()) {
+                ReplayIdentity id = e.replayIdentity();
+                if (!claimed.contains(id) || !batchSeen.add(id)) {
+                    continue;
+                }
+            }
+            byTable.computeIfAbsent(e.event().table(), k -> new ArrayList<>()).add(e);
+        }
+        return byTable;
+    }
+
+    private static Map<ReplayIdentity, ReplayOutcome> resolveTerminalOutcomes(
+            Connection c,
+            Set<ReplayIdentity> claimed,
+            String label) throws SQLException {
+        if (claimed.isEmpty()) {
+            return Map.of();
+        }
+        Map<ReplayIdentity, ReplayOutcome> outcomes = findCompletedReplayOutcomes(c, claimed);
+        for (ReplayIdentity id : claimed) {
+            ReplayOutcome outcome = outcomes.get(id);
+            if (outcome == null || outcome == ReplayOutcome.CLAIMED) {
+                throw new IllegalStateException("Replay identity " + id.replayId()
+                        + " did not receive a terminal " + label + " (outcome=" + outcome + ")");
+            }
+        }
+        return outcomes;
     }
 
     public static Set<ReplayIdentity> claimReplays(Connection c, Collection<RoutedEvent> events)

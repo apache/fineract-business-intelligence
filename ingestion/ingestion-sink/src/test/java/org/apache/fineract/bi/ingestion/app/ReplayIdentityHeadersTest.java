@@ -21,6 +21,7 @@ package org.apache.fineract.bi.ingestion.app;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
@@ -49,18 +50,16 @@ public class ReplayIdentityHeadersTest {
     }
 
     @Test
-    public void readsLegacyThreeHeaderFormatWithSynthesizedLineageUuid() {
+    public void rejectsCoordinateOnlyHeadersMissingReplayId() {
         RecordHeaders headers = new RecordHeaders();
         headers.add(ReplayIdentity.TOPIC_HEADER, bytes("fineract.cdc.dlt"));
         headers.add(ReplayIdentity.PARTITION_HEADER, bytes("2"));
         headers.add(ReplayIdentity.OFFSET_HEADER, bytes("91"));
 
-        Optional<ReplayIdentity> read = ReplayIdentityHeaders.read(headers);
-        assertTrue(read.isPresent());
-        assertEquals(read.get().dltTopic(), "fineract.cdc.dlt");
-        assertEquals(read.get().dltPartition(), 2);
-        assertEquals(read.get().dltOffset(), 91L);
-        assertEquals(read.get().replayId(), ReplayIdentity.legacyLineageId("fineract.cdc.dlt", 2, 91L));
+        IllegalArgumentException ex = expectThrows(
+                IllegalArgumentException.class,
+                () -> ReplayIdentityHeaders.read(headers));
+        assertTrue(ex.getMessage().contains("missing " + ReplayIdentity.ID_HEADER));
     }
 
     @Test
@@ -79,8 +78,8 @@ public class ReplayIdentityHeadersTest {
 
     @Test
     public void addReplacesExistingIdentityHeaders() {
-        ReplayIdentity first = new ReplayIdentity("fineract.cdc.dlt", 0, 10);
-        ReplayIdentity second = new ReplayIdentity("fineract.cdc.dlt", 1, 20);
+        ReplayIdentity first = new ReplayIdentity(UUID.randomUUID(), "fineract.cdc.dlt", 0, 10);
+        ReplayIdentity second = new ReplayIdentity(UUID.randomUUID(), "fineract.cdc.dlt", 1, 20);
         RecordHeaders headers = new RecordHeaders();
 
         ReplayIdentityHeaders.add(headers, first);
@@ -209,7 +208,7 @@ public class ReplayIdentityHeadersTest {
 
     @Test
     public void copiedIdentityIsIndependentOfSourceHeaders() {
-        ReplayIdentity identity = new ReplayIdentity("fineract.cdc.dlt", 0, 5);
+        ReplayIdentity identity = new ReplayIdentity(UUID.randomUUID(), "fineract.cdc.dlt", 0, 5);
         RecordHeaders source = new RecordHeaders();
         RecordHeaders target = new RecordHeaders();
 

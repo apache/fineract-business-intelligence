@@ -92,14 +92,6 @@ public final class DeadLetterReader implements AutoCloseable {
                     : Map.of();
             Objects.requireNonNull(stopReason, "stopReason");
         }
-
-        public ScanResult(long recordsScanned, Map<TopicPartition, PartitionBounds> partitions) {
-            this(recordsScanned, recordsScanned, 0L, partitions, StopReason.COMPLETED);
-        }
-
-        public long recordsRead() {
-            return recordsScanned;
-        }
     }
 
     private final org.apache.kafka.clients.consumer.Consumer<byte[], byte[]> consumer;

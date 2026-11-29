@@ -46,24 +46,13 @@ public class ReplayIdentityTest {
     }
 
     @Test
-    public void legacyFallbackProducesDeterministicLineageId() {
-        ReplayIdentity first = new ReplayIdentity("fineract.cdc.dlt", 1, 42);
-        ReplayIdentity second = new ReplayIdentity("fineract.cdc.dlt", 1, 42);
-        ReplayIdentity different = new ReplayIdentity("fineract.cdc.dlt", 1, 43);
-
-        assertEquals(first, second);
-        assertEquals(first.hashCode(), second.hashCode());
-        assertNotEquals(first, different);
-    }
-
-    @Test
     public void legacyTimestampMetadataFallbackProducesDeterministicId() {
         ReplayIdentity first = new ReplayIdentity(
-                "fineract.cdc.dlt", 1, 42, 1000L, "fineract.cdc.m_loan", 0, 50L);
+                "fineract.cdc.dlt", 1, 42, 1000L, null, null, "fineract.cdc.m_loan", 0, 50L);
         ReplayIdentity second = new ReplayIdentity(
-                "fineract.cdc.dlt", 1, 42, 1000L, "fineract.cdc.m_loan", 0, 50L);
+                "fineract.cdc.dlt", 1, 42, 1000L, null, null, "fineract.cdc.m_loan", 0, 50L);
         ReplayIdentity differentTimestamp = new ReplayIdentity(
-                "fineract.cdc.dlt", 1, 42, 2000L, "fineract.cdc.m_loan", 0, 50L);
+                "fineract.cdc.dlt", 1, 42, 2000L, null, null, "fineract.cdc.m_loan", 0, 50L);
 
         assertEquals(first, second);
         assertEquals(first.hashCode(), second.hashCode());
@@ -109,17 +98,9 @@ public class ReplayIdentityTest {
                 + ":" + origOff;
         UUID expectedUuid = UUID.nameUUIDFromBytes(expectedKey.getBytes(java.nio.charset.StandardCharsets.UTF_8));
 
-        UUID from7ArgMethod = ReplayIdentity.legacyFallbackId(
-                topic, partition, offset, timestamp, origTopic, origPart, origOff);
-        assertEquals(from7ArgMethod, expectedUuid);
-
         UUID from9ArgMethod = ReplayIdentity.legacyFallbackId(
                 topic, partition, offset, timestamp, null, null, origTopic, origPart, origOff);
         assertEquals(from9ArgMethod, expectedUuid);
-
-        ReplayIdentity from7ArgConstructor = new ReplayIdentity(
-                topic, partition, offset, timestamp, origTopic, origPart, origOff);
-        assertEquals(from7ArgConstructor.replayId(), expectedUuid);
 
         ReplayIdentity from9ArgConstructor = new ReplayIdentity(
                 topic, partition, offset, timestamp, null, null, origTopic, origPart, origOff);

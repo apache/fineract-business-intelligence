@@ -1,4 +1,3 @@
-
 /*
  * Licensed to the Apache Software Foundation (ASF) under one
  * or more contributor license agreements.  See the NOTICE file
@@ -174,18 +173,15 @@ public final class DeadLetterSummary {
         }
     }
 
-
     public static List<Group> summarize(Iterable<DeadLetterRecord> records) {
-    Objects.requireNonNull(records, "records");
+        Objects.requireNonNull(records, "records");
 
-    Accumulator accumulator = new Accumulator();
+        Accumulator accumulator = new Accumulator();
 
-    for (DeadLetterRecord record : records) {
-        accumulator.add(record);
+        for (DeadLetterRecord record : records) {
+            accumulator.add(record);
+        }
+
+        return accumulator.snapshot();
     }
-
-    return accumulator.snapshot();
-}
-
-
 }

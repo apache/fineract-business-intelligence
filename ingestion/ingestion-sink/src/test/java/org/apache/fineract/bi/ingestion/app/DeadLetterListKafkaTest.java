@@ -1,4 +1,3 @@
-
 /*
  * Licensed to the Apache Software Foundation (ASF) under one
  * or more contributor license agreements.  See the NOTICE file
@@ -142,7 +141,7 @@ public class DeadLetterListKafkaTest {
 
         List<DeadLetterSummary.Group> groups = accumulator.snapshot();
 
-        assertThat(scan.recordsRead()).isEqualTo(3);
+        assertThat(scan.recordsScanned()).isEqualTo(3);
         assertThat(scan.partitions()).hasSize(2);
         assertThat(groups).hasSize(2);
 

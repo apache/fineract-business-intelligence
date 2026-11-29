@@ -256,6 +256,13 @@ public class DeadLetterListCommandTest {
                 });
     }
 
+    private static DeadLetterReader.ScanResult scanResult(
+            long count,
+            Map<TopicPartition, DeadLetterReader.PartitionBounds> partitions) {
+        return new DeadLetterReader.ScanResult(
+                count, count, 0L, partitions, DeadLetterReader.StopReason.COMPLETED);
+    }
+
     private static String render(
             DeadLetterReader.ScanResult scan,
             List<DeadLetterSummary.Group> groups) {
@@ -263,17 +270,33 @@ public class DeadLetterListCommandTest {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 
         try (PrintStream out = new PrintStream(bytes, true, StandardCharsets.UTF_8)) {
-            DeadLetterListCommand.render(DLT, scan, groups, out);
+            DeadLetterListCommand.render(DLT, scan, groups, 0L, null, out);
         }
 
         return bytes.toString(StandardCharsets.UTF_8);
+    }
+
+    private static String runList(
+            List<ConsumerRecord<byte[], byte[]>> records,
+            Map<UUID, ReplayOutcome> outcomes,
+            List<UUID> queriedUuids,
+            String... args) throws Exception {
+        MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, records);
+        DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
+        Connection conn = mockConnection(outcomes, queriedUuids, new AtomicInteger(0), null);
+        MockDataSource ds = new MockDataSource(conn);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        DeadLetterListCommand.run(testConfig(), CONTRACT, args,
+                new PrintStream(out, true, StandardCharsets.UTF_8), ds, reader);
+        assertThat(consumer.closed()).isTrue();
+        return out.toString(StandardCharsets.UTF_8);
     }
 
     @Test
     public void displaysGroupedCountsAndPartitionSpecificOffsetRanges() {
         TopicPartition dlt0 = new TopicPartition(DLT, 0);
 
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(
+        DeadLetterReader.ScanResult scan = scanResult(
                 2,
                 Map.of(dlt0, new DeadLetterReader.PartitionBounds(10, 12)));
 
@@ -306,8 +329,7 @@ public class DeadLetterListCommandTest {
 
     @Test
     public void displaysEmptyDltMessage() {
-        DeadLetterReader.ScanResult scan =
-                new DeadLetterReader.ScanResult(0, Map.of());
+        DeadLetterReader.ScanResult scan = scanResult(0, Map.of());
 
         String output = render(scan, List.of());
 
@@ -318,8 +340,7 @@ public class DeadLetterListCommandTest {
 
     @Test
     public void escapesControlCharactersInDisplayedMetadata() {
-        DeadLetterReader.ScanResult scan =
-                new DeadLetterReader.ScanResult(1, Map.of());
+        DeadLetterReader.ScanResult scan = scanResult(1, Map.of());
 
         DeadLetterSummary.Group group = new DeadLetterSummary.Group(
                 new DeadLetterSummary.Key("BAD\nREASON", "batch_job_instance", "bank-a"),
@@ -368,171 +389,96 @@ public class DeadLetterListCommandTest {
         MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, List.of(r));
         DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
 
-        AtomicInteger closeCalls = new AtomicInteger(0);
-        Connection conn = mockConnection(Map.of(), new ArrayList<>(), closeCalls, null);
+        Connection conn = mockConnection(Map.of(), new ArrayList<>(), new AtomicInteger(0), null);
         MockDataSource ds = new MockDataSource(conn);
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         DeadLetterListCommand.run(testConfig(), CONTRACT, new String[0], new PrintStream(out, true, StandardCharsets.UTF_8), ds, reader);
 
-        String result = out.toString(StandardCharsets.UTF_8);
-        assertThat(result)
+        assertThat(out.toString(StandardCharsets.UTF_8))
                 .contains("Records scanned: 1")
                 .contains("batch_job_instance")
                 .doesNotContain("Historical replay ledger outcomes");
-
         assertThat(ds.getConnectionCalls.get()).isZero();
         assertThat(consumer.closed()).isTrue();
     }
 
     @Test
-    public void withLedgerDisplaysAppliedOutcome() throws Exception {
+    public void withLedgerDisplaysTerminalAndAbsentOutcomes() throws Exception {
         UUID appliedUuid = UUID.randomUUID();
-        ConsumerRecord<byte[], byte[]> r = createConsumerRecord(DLT, 0, 10L, "bank-a", "batch_job_instance", 100L, appliedUuid, false);
-        MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, List.of(r));
-        DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
+        UUID staleUuid = UUID.randomUUID();
+        UUID supersededUuid = UUID.randomUUID();
+        UUID absentUuid = UUID.randomUUID();
+
+        ConsumerRecord<byte[], byte[]> r1 = createConsumerRecord(DLT, 0, 10L, "bank-a", "batch_job_instance", 100L, appliedUuid, false);
+        ConsumerRecord<byte[], byte[]> r2 = createConsumerRecord(DLT, 0, 11L, "bank-a", "batch_job_instance", 101L, staleUuid, false);
+        ConsumerRecord<byte[], byte[]> r3 = createConsumerRecord(DLT, 0, 12L, "bank-a", "batch_job_instance", 102L, supersededUuid, false);
+        ConsumerRecord<byte[], byte[]> r4 = createConsumerRecord(DLT, 0, 13L, "bank-a", "batch_job_instance", 103L, absentUuid, false);
 
         List<UUID> queriedUuids = new ArrayList<>();
-        Connection conn = mockConnection(Map.of(appliedUuid, ReplayOutcome.APPLIED), queriedUuids, new AtomicInteger(0), null);
-        MockDataSource ds = new MockDataSource(conn);
+        String result = runList(
+                List.of(r1, r2, r3, r4),
+                Map.of(
+                        appliedUuid, ReplayOutcome.APPLIED,
+                        staleUuid, ReplayOutcome.SKIPPED_STALE,
+                        supersededUuid, ReplayOutcome.SKIPPED_SUPERSEDED),
+                queriedUuids,
+                "--with-ledger");
 
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        DeadLetterListCommand.run(testConfig(), CONTRACT, new String[]{"--with-ledger"},
-                new PrintStream(out, true, StandardCharsets.UTF_8), ds, reader);
-
-        String result = out.toString(StandardCharsets.UTF_8);
         assertThat(result)
                 .contains("Historical replay ledger outcomes (meta.replay_ledger):")
                 .contains("- APPLIED: 1")
-                .contains("- SKIPPED_STALE: 0")
-                .contains("- No ledger entry: 0")
-                .contains("Historical record outcomes:")
-                .contains(appliedUuid.toString() + "\tAPPLIED");
-
-        assertThat(queriedUuids).containsExactly(appliedUuid);
-        assertThat(ds.getConnectionCalls.get()).isEqualTo(1);
-        assertThat(consumer.closed()).isTrue();
-    }
-
-    @Test
-    public void withLedgerDisplaysSkippedStaleAndSkippedSuperseded() throws Exception {
-        UUID staleUuid = UUID.randomUUID();
-        UUID supersededUuid = UUID.randomUUID();
-
-        ConsumerRecord<byte[], byte[]> r1 = createConsumerRecord(DLT, 0, 10L, "bank-a", "batch_job_instance", 100L, staleUuid, false);
-        ConsumerRecord<byte[], byte[]> r2 = createConsumerRecord(DLT, 0, 11L, "bank-a", "batch_job_instance", 101L, supersededUuid, false);
-        MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, List.of(r1, r2));
-        DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
-
-        Connection conn = mockConnection(
-                Map.of(staleUuid, ReplayOutcome.SKIPPED_STALE, supersededUuid, ReplayOutcome.SKIPPED_SUPERSEDED),
-                new ArrayList<>(), new AtomicInteger(0), null);
-        MockDataSource ds = new MockDataSource(conn);
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        DeadLetterListCommand.run(testConfig(), CONTRACT, new String[]{"--with-ledger"},
-                new PrintStream(out, true, StandardCharsets.UTF_8), ds, reader);
-
-        String result = out.toString(StandardCharsets.UTF_8);
-        assertThat(result)
-                .contains("- APPLIED: 0")
                 .contains("- SKIPPED_STALE: 1")
                 .contains("- SKIPPED_SUPERSEDED: 1")
-                .contains(staleUuid.toString() + "\tSKIPPED_STALE")
-                .contains(supersededUuid.toString() + "\tSKIPPED_SUPERSEDED");
-    }
-
-    @Test
-    public void withLedgerDisplaysNoLedgerEntryNotUnprocessed() throws Exception {
-        UUID absentUuid = UUID.randomUUID();
-
-        ConsumerRecord<byte[], byte[]> r = createConsumerRecord(DLT, 0, 10L, "bank-a", "batch_job_instance", 100L, absentUuid, false);
-        MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, List.of(r));
-        DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
-
-        Connection conn = mockConnection(Map.of(), new ArrayList<>(), new AtomicInteger(0), null);
-        MockDataSource ds = new MockDataSource(conn);
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        DeadLetterListCommand.run(testConfig(), CONTRACT, new String[]{"--with-ledger"},
-                new PrintStream(out, true, StandardCharsets.UTF_8), ds, reader);
-
-        String result = out.toString(StandardCharsets.UTF_8);
-        assertThat(result)
                 .contains("- No ledger entry: 1")
-                .contains(absentUuid.toString() + "\tNo ledger entry")
+                .contains("Historical record outcomes:")
+                .contains(appliedUuid + "\tAPPLIED")
+                .contains(staleUuid + "\tSKIPPED_STALE")
+                .contains(supersededUuid + "\tSKIPPED_SUPERSEDED")
+                .contains(absentUuid + "\tNo ledger entry")
                 .doesNotContain("Unprocessed");
+        assertThat(queriedUuids).containsExactlyInAnyOrder(appliedUuid, staleUuid, supersededUuid, absentUuid);
     }
 
     @Test
     public void withLedgerHandlesMissingOrMalformedReplayIdentityExplicitly() throws Exception {
         ConsumerRecord<byte[], byte[]> invalidRecord = createConsumerRecord(
                 DLT, 0, 10L, "bank-a", "batch_job_instance", 100L, null, true);
-        MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, List.of(invalidRecord));
-        DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
 
         List<UUID> queriedUuids = new ArrayList<>();
-        Connection conn = mockConnection(Map.of(), queriedUuids, new AtomicInteger(0), null);
-        MockDataSource ds = new MockDataSource(conn);
+        String result = runList(List.of(invalidRecord), Map.of(), queriedUuids, "--with-ledger");
 
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        DeadLetterListCommand.run(testConfig(), CONTRACT, new String[]{"--with-ledger"},
-                new PrintStream(out, true, StandardCharsets.UTF_8), ds, reader);
-
-        String result = out.toString(StandardCharsets.UTF_8);
         assertThat(result)
                 .contains("Warning: Found 1 record(s) with invalid replay identity metadata")
                 .contains("- Identity unavailable: 1")
                 .contains("- No ledger entry: 0")
                 .contains("Identity unavailable (Invalid UUID in replay identity header fbi.replay.id)");
-
         assertThat(queriedUuids).isEmpty();
     }
 
     @Test
     public void withLedgerHandlesDuplicateReplayIdentitiesCorrectly() throws Exception {
         UUID sharedUuid = UUID.randomUUID();
-
         ConsumerRecord<byte[], byte[]> r1 = createConsumerRecord(DLT, 0, 10L, "bank-a", "batch_job_instance", 100L, sharedUuid, false);
         ConsumerRecord<byte[], byte[]> r2 = createConsumerRecord(DLT, 0, 11L, "bank-a", "batch_job_instance", 101L, sharedUuid, false);
-        MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, List.of(r1, r2));
-        DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
 
         List<UUID> queriedUuids = new ArrayList<>();
-        Connection conn = mockConnection(Map.of(sharedUuid, ReplayOutcome.APPLIED), queriedUuids, new AtomicInteger(0), null);
-        MockDataSource ds = new MockDataSource(conn);
+        String result = runList(List.of(r1, r2), Map.of(sharedUuid, ReplayOutcome.APPLIED), queriedUuids, "--with-ledger");
 
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        DeadLetterListCommand.run(testConfig(), CONTRACT, new String[]{"--with-ledger"},
-                new PrintStream(out, true, StandardCharsets.UTF_8), ds, reader);
-
-        String result = out.toString(StandardCharsets.UTF_8);
         assertThat(result)
                 .contains("- APPLIED: 2")
                 .contains("fineract.cdc.dlt[0]@10\tfineract.cdc.batch_job_instance[0]@100\t" + sharedUuid + "\tAPPLIED")
                 .contains("fineract.cdc.dlt[0]@11\tfineract.cdc.batch_job_instance[0]@101\t" + sharedUuid + "\tAPPLIED");
-
         assertThat(queriedUuids).containsExactly(sharedUuid);
     }
 
     @Test
     public void withLedgerEmptyDltScanWorksCleanly() throws Exception {
-        MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, List.of());
-        DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
+        String result = runList(List.of(), Map.of(), new ArrayList<>(), "--with-ledger");
 
-        Connection conn = mockConnection(Map.of(), new ArrayList<>(), new AtomicInteger(0), null);
-        MockDataSource ds = new MockDataSource(conn);
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        DeadLetterListCommand.run(testConfig(), CONTRACT, new String[]{"--with-ledger"},
-                new PrintStream(out, true, StandardCharsets.UTF_8), ds, reader);
-
-        String result = out.toString(StandardCharsets.UTF_8);
         assertThat(result)
                 .contains("Records scanned: 0")
                 .contains("No dead-lettered records found.");
-
-        assertThat(consumer.closed()).isTrue();
     }
 
     @Test
@@ -609,6 +555,10 @@ public class DeadLetterListCommandTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Duplicate option: '--with-ledger'.");
 
+        assertThatThrownBy(() -> DeadLetterListCommand.parseArgs(new String[]{"--LIMIT=10", "--limit=20"}))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Duplicate option: '--limit'.");
+
         assertThatThrownBy(() -> DeadLetterListCommand.parseArgs(new String[]{"--"}))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Empty option name: '--'.");
@@ -617,34 +567,21 @@ public class DeadLetterListCommandTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Invalid boolean value 'maybe' for option '--with-ledger'. Expected 'true' or 'false'.");
 
-        Map<String, String> opts = DeadLetterListCommand.parseArgs(new String[]{"--with-ledger=false"});
-        assertThat(opts.get("with-ledger")).isEqualTo("false");
-
-        Map<String, String> opts2 = DeadLetterListCommand.parseArgs(new String[]{"--with-ledger"});
-        assertThat(opts2.get("with-ledger")).isEqualTo("true");
+        assertThat(DeadLetterListCommand.parseArgs(new String[]{"--with-ledger=false"}).get("with-ledger"))
+                .isEqualTo("false");
+        assertThat(DeadLetterListCommand.parseArgs(new String[]{"--with-ledger"}).get("with-ledger"))
+                .isEqualTo("true");
 
         ConsumerRecord<byte[], byte[]> r = createConsumerRecord(DLT, 0, 10L, "bank-a", "batch_job_instance", 100L, UUID.randomUUID(), false);
-        MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, List.of(r));
-        DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
-        assertThatThrownBy(() -> DeadLetterListCommand.run(
-                testConfig(), CONTRACT, new String[]{"--limit=0"},
-                new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8), null, reader))
+        assertThatThrownBy(() -> runList(List.of(r), Map.of(), null, "--limit=0"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Limit must be positive: 0");
 
-        MockConsumer<byte[], byte[]> consumer2 = createMockConsumer(DLT, List.of(r));
-        DeadLetterReader reader2 = new DeadLetterReader(consumer2, DLT, CONTRACT);
-        assertThatThrownBy(() -> DeadLetterListCommand.run(
-                testConfig(), CONTRACT, new String[]{"--with-ledger", "--max-bytes=-10"},
-                new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8), null, reader2))
+        assertThatThrownBy(() -> runList(List.of(r), Map.of(), null, "--with-ledger", "--max-bytes=-10"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("max-bytes must be positive: -10");
 
-        MockConsumer<byte[], byte[]> consumer3 = createMockConsumer(DLT, List.of(r));
-        DeadLetterReader reader3 = new DeadLetterReader(consumer3, DLT, CONTRACT);
-        assertThatThrownBy(() -> DeadLetterListCommand.run(
-                testConfig(), CONTRACT, new String[]{"--max-bytes=100"},
-                new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8), null, reader3))
+        assertThatThrownBy(() -> runList(List.of(r), Map.of(), null, "--max-bytes=100"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Cannot specify --max-bytes without --with-ledger.");
     }
@@ -657,14 +594,8 @@ public class DeadLetterListCommandTest {
         ConsumerRecord<byte[], byte[]> big2 = createConsumerRecordWithKey(
                 DLT, 0, 11L, largeKey, "bank-a", "batch_job_instance", 101L, UUID.randomUUID(), false);
 
-        MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, List.of(big1, big2));
-        DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
+        String result = runList(List.of(big1, big2), Map.of(), null);
 
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        DeadLetterListCommand.run(testConfig(), CONTRACT, new String[0],
-                new PrintStream(out, true, StandardCharsets.UTF_8), null, reader);
-
-        String result = out.toString(StandardCharsets.UTF_8);
         assertThat(result)
                 .contains("Records scanned: 2")
                 .contains("Records matched: 2")
@@ -674,7 +605,7 @@ public class DeadLetterListCommandTest {
     }
 
     @Test
-    public void withLedgerEnforcesDefaultByteBudget() throws Exception {
+    public void withLedgerEnforcesDefaultByteBudgetAndMaxBytesOverride() throws Exception {
         byte[] largeKey = new byte[35 * 1024 * 1024];
         UUID u1 = UUID.randomUUID();
         UUID u2 = UUID.randomUUID();
@@ -683,43 +614,16 @@ public class DeadLetterListCommandTest {
         ConsumerRecord<byte[], byte[]> big2 = createConsumerRecordWithKey(
                 DLT, 0, 11L, largeKey, "bank-a", "batch_job_instance", 101L, u2, false);
 
-        MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, List.of(big1, big2));
-        DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
-
-        Connection conn = mockConnection(Map.of(u1, ReplayOutcome.APPLIED), new ArrayList<>(), new AtomicInteger(0), null);
-        MockDataSource ds = new MockDataSource(conn);
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        DeadLetterListCommand.run(testConfig(), CONTRACT, new String[]{"--with-ledger"},
-                new PrintStream(out, true, StandardCharsets.UTF_8), ds, reader);
-
-        String result = out.toString(StandardCharsets.UTF_8);
-        assertThat(result)
+        String defaultBudgetResult = runList(List.of(big1, big2), Map.of(u1, ReplayOutcome.APPLIED), null, "--with-ledger");
+        assertThat(defaultBudgetResult)
                 .contains("Records scanned: 1")
                 .contains("Stop reason: BYTE_BUDGET_REACHED")
                 .contains("Warning: Listing stopped early because the byte budget was reached; not all partitions were fully scanned.")
                 .contains("Partitions in snapshot: 1 (scan stopped early: BYTE_BUDGET_REACHED)");
-    }
 
-    @Test
-    public void withLedgerSupportsExplicitMaxBytesOverride() throws Exception {
-        UUID u1 = UUID.randomUUID();
-        UUID u2 = UUID.randomUUID();
         ConsumerRecord<byte[], byte[]> r1 = createConsumerRecord(DLT, 0, 10L, "bank-a", "batch_job_instance", 100L, u1, false);
-        ConsumerRecord<byte[], byte[]> r2 = createConsumerRecord(DLT, 0, 11L, "bank-a", "batch_job_instance", 101L, u2, false);
-
-        MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, List.of(r1, r2));
-        DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
-
-        Connection conn = mockConnection(Map.of(u1, ReplayOutcome.APPLIED), new ArrayList<>(), new AtomicInteger(0), null);
-        MockDataSource ds = new MockDataSource(conn);
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        DeadLetterListCommand.run(testConfig(), CONTRACT, new String[]{"--with-ledger", "--max-bytes=1"},
-                new PrintStream(out, true, StandardCharsets.UTF_8), ds, reader);
-
-        String result = out.toString(StandardCharsets.UTF_8);
-        assertThat(result)
+        String overrideResult = runList(List.of(r1), Map.of(u1, ReplayOutcome.APPLIED), null, "--with-ledger", "--max-bytes=1");
+        assertThat(overrideResult)
                 .contains("Records scanned: 0")
                 .contains("Stop reason: BYTE_BUDGET_REACHED")
                 .contains("Warning: Listing stopped early because the byte budget was reached; not all partitions were fully scanned.");
@@ -729,14 +633,9 @@ public class DeadLetterListCommandTest {
     public void defaultListingDisplaysInvalidIdentityWarningWithoutRetainingRecords() throws Exception {
         ConsumerRecord<byte[], byte[]> invalidRecord = createConsumerRecord(
                 DLT, 0, 10L, "bank-a", "batch_job_instance", 100L, null, true);
-        MockConsumer<byte[], byte[]> consumer = createMockConsumer(DLT, List.of(invalidRecord));
-        DeadLetterReader reader = new DeadLetterReader(consumer, DLT, CONTRACT);
 
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        DeadLetterListCommand.run(testConfig(), CONTRACT, new String[0],
-                new PrintStream(out, true, StandardCharsets.UTF_8), null, reader);
+        String result = runList(List.of(invalidRecord), Map.of(), null);
 
-        String result = out.toString(StandardCharsets.UTF_8);
         assertThat(result)
                 .contains("Warning: Found 1 record(s) with invalid replay identity metadata (refused by dlt-replay).")
                 .doesNotContain("Historical replay ledger outcomes");

@@ -30,6 +30,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import org.apache.fineract.bi.ingestion.contract.Contract;
 import org.apache.fineract.bi.ingestion.contract.ContractLoader;
 import org.apache.fineract.bi.ingestion.routing.OwnershipSnapshot;
@@ -365,8 +366,8 @@ public class WarehousePreflightValidatorTest {
     @Test
     public void validateWarehouseReturnsPredictedOutcomesForReplayEvents() throws Exception {
         MockWriter writer = new MockWriter();
-        ReplayIdentity id1 = new ReplayIdentity("fineract.dlt.batch_job_instance", 0, 100L);
-        ReplayIdentity id2 = new ReplayIdentity("fineract.dlt.batch_job_instance", 0, 101L);
+        ReplayIdentity id1 = new ReplayIdentity(UUID.randomUUID(), "fineract.dlt.batch_job_instance", 0, 100L);
+        ReplayIdentity id2 = new ReplayIdentity(UUID.randomUUID(), "fineract.dlt.batch_job_instance", 0, 101L);
         writer.predictedOutcomes = Map.of(
                 id1, ReplayOutcome.APPLIED,
                 id2, ReplayOutcome.SKIPPED_STALE);

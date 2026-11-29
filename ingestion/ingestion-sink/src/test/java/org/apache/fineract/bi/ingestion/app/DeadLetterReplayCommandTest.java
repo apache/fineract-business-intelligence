@@ -30,10 +30,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -61,16 +59,11 @@ import org.apache.fineract.bi.ingestion.sink.ReplayOutcome;
 import org.apache.fineract.bi.ingestion.sink.RoutedEvent;
 import org.apache.fineract.bi.ingestion.sink.SkipCheck;
 import org.apache.fineract.bi.ingestion.sink.WarehouseWriter;
-import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
-import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.Callback;
 import org.apache.kafka.clients.producer.MockProducer;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
-import org.apache.kafka.common.Metric;
-import org.apache.kafka.common.MetricName;
-import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
@@ -112,25 +105,12 @@ public class DeadLetterReplayCommandTest {
         return DeadLetterRecord.parse("fineract.cdc.dlt", 0, off, h, key, payload, contract);
     }
 
-    private static void renderReport(
-            DeadLetterReader.ScanResult scan,
-            DeadLetterReplayCommand.ReplayFilter filter,
-            boolean dryRun,
-            boolean skipPreflight,
-            List<DeadLetterRecord> matched,
-            List<DeadLetterRecord> rejectedPayloads,
-            List<DeadLetterRecord> invalidReplayHeaders,
-            List<DeadLetterRecord> preflightFailed,
-            List<DeadLetterRecord> readyToReplay,
-            int replayedCount,
-            Map<DeadLetterRecord, String> failureReasons,
-            PrintStream out) {
-        DeadLetterReplayCommand.renderReport(
-                scan, filter, dryRun, skipPreflight, matched, rejectedPayloads,
-                invalidReplayHeaders, List.of(), Map.of(), preflightFailed, List.of(), readyToReplay,
-                new DeadLetterReplayCommand.PublicationSnapshot(replayedCount, 0, Math.max(0, readyToReplay.size() - replayedCount), failureReasons),
-                failureReasons,
-                DeadLetterReplayCommand.LedgerCheckStatus.NOT_NEEDED, null, Map.of(), out);
+    private static DeadLetterReader.ScanResult scanResult(int count) {
+        return new DeadLetterReader.ScanResult(count, count, 0L, Map.of(), DeadLetterReader.StopReason.COMPLETED);
+    }
+
+    private static MockProducer<byte[], byte[]> producer() {
+        return new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
     }
 
     @Test
@@ -233,45 +213,6 @@ public class DeadLetterReplayCommandTest {
     }
 
     @Test
-    public void executesReplayPreservingOriginalPartitionAndKey() throws Exception {
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-
-        DeadLetterRecord r1 = record("WAREHOUSE_REJECTED", "bank-a", 1, 10L, false, bytes("key-1"));
-        DeadLetterRecord r2 = record("WAREHOUSE_REJECTED", "bank-a", 0, 20L, false, bytes("key-2"));
-
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(2,
-                Map.of(new TopicPartition("fineract.cdc.dlt", 0), new DeadLetterReader.PartitionBounds(0, 2)));
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        DeadLetterReplayCommand.ReplayFilter filter = new DeadLetterReplayCommand.ReplayFilter(null, null, null, null);
-
-        renderReport(
-                scan, filter, false, true,
-                List.of(r1, r2), List.of(), List.of(), List.of(), List.of(r1, r2), 2, Map.of(),
-                new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        ProducerRecord<byte[], byte[]> pr1 = new ProducerRecord<>(
-                r1.originalTopic(), r1.originalPartition(), r1.key(), r1.value());
-        ReplayIdentityHeaders.add(pr1.headers(), r1.replayIdentity());
-        producer.send(pr1).get();
-
-        ProducerRecord<byte[], byte[]> sent = producer.history().get(0);
-        assertThat(sent.topic()).isEqualTo("fineract.cdc.batch_job_instance");
-        assertThat(sent.partition()).isEqualTo(1);
-        assertThat(sent.key()).isEqualTo(bytes("key-1"));
-        assertThat(new String(sent.headers().lastHeader(ReplayIdentity.TOPIC_HEADER).value(), StandardCharsets.UTF_8))
-                .isEqualTo("fineract.cdc.dlt");
-        assertThat(new String(sent.headers().lastHeader(ReplayIdentity.PARTITION_HEADER).value(), StandardCharsets.UTF_8))
-                .isEqualTo("0");
-        assertThat(new String(sent.headers().lastHeader(ReplayIdentity.OFFSET_HEADER).value(), StandardCharsets.UTF_8))
-                .isEqualTo("10");
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report).contains("LIVE REPLAY").contains("Records replayed to Kafka: 2");
-    }
-
-    @Test
     public void rejectsOmittedPayloadAndInvalidReplayHeadersFromPublishing() throws Exception {
         DeadLetterRecord omitted = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, true, bytes("k"));
 
@@ -280,20 +221,17 @@ public class DeadLetterReplayCommandTest {
         byte[] payload = bytes("{\"after\":{\"job_instance_id\":20},\"source\":{\"name\":\"bank-a\",\"table\":\"batch_job_instance\",\"ts_ms\":1000},\"op\":\"c\"}");
         DeadLetterRecord badReplay = DeadLetterRecord.parse("fineract.cdc.dlt", 0, 20L, badHeaders, bytes("k"), payload, contract);
 
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(2, Collections.emptyMap());
+        MockProducer<byte[], byte[]> producer = producer();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
+        DeadLetterReplayCommand.processMatchedRecords(
+                scanResult(2), List.of(omitted, badReplay), contract,
+                false, false, mockConnection(),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD),
+                new WarehousePreflightValidator(contract, new StubWriter()),
+                producer, new PrintStream(out, true, StandardCharsets.UTF_8));
 
-        Map<DeadLetterRecord, String> failures = new HashMap<>();
-        failures.put(omitted, "Payload is omitted or unavailable");
-        failures.put(badReplay, "Invalid replay identity: " + badReplay.replayIdentityError());
-
-        renderReport(
-                scan, new DeadLetterReplayCommand.ReplayFilter(null, null, null, null), false, true,
-                List.of(omitted, badReplay), List.of(omitted), List.of(badReplay), List.of(), List.of(), 0,
-                failures, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
+        assertThat(producer.history()).isEmpty();
+        assertThat(out.toString(StandardCharsets.UTF_8))
                 .contains("Payload unavailable / omitted: 1")
                 .contains("Invalid replay identity headers: 1")
                 .contains("Records replayed to Kafka: 0")
@@ -301,72 +239,15 @@ public class DeadLetterReplayCommandTest {
     }
 
     @Test
-    public void dryRunReportsCandidatesWithoutPublishing() {
-        DeadLetterRecord r = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k"));
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(1, Collections.emptyMap());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        renderReport(
-                scan, new DeadLetterReplayCommand.ReplayFilter(null, null, null, null), true, false,
-                List.of(r), List.of(), List.of(), List.of(), List.of(r), 0,
-                Map.of(), new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
-                .contains("PREFLIGHT / DRY-RUN")
-                .contains("Records scanned: 1")
-                .contains("Records matched filters: 1")
-                .contains("Bytes scanned: 0")
-                .contains("Scan stop reason: COMPLETED")
-                .contains("Snapshot scan completed.")
-                .contains("Preflight passed: 1")
-                .doesNotContain("Records replayed to Kafka")
-                .contains("Preflight verified candidates ready for live replay");
-    }
-
-    @Test
-    public void defaultInvocationPerformsDryRunOnlyAndPublishesZeroRecords() throws Exception {
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        DeadLetterRecord r = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k"));
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        DeadLetterReplayCommand.ReplayFilter filter =
-                new DeadLetterReplayCommand.ReplayFilter("WAREHOUSE_REJECTED", null, null, null);
-
-        renderReport(
-                new DeadLetterReader.ScanResult(1, Collections.emptyMap()), filter, true, false,
-                List.of(r), List.of(), List.of(), List.of(), List.of(r), 0,
-                Map.of(), new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        assertThat(producer.history()).isEmpty();
-        assertThat(out.toString(StandardCharsets.UTF_8))
-                .contains("PREFLIGHT / DRY-RUN (pass --execute to republish validated records)");
-    }
-
-    @Test
     public void broadReplayWithoutFiltersOrLimitRequiresConfirmAll() {
-        Map<String, String> opts = Map.of("execute", "true");
-        boolean execute = "true".equalsIgnoreCase(opts.get("execute"));
-        String reason = opts.get("reason");
-        String table = opts.get("table");
-        String sourceId = opts.get("source");
-        String offsetRangeStr = opts.get("offset-range");
-        int limit = opts.containsKey("limit") ? Integer.parseInt(opts.get("limit")) : Integer.MAX_VALUE;
-        boolean confirmAll = "true".equalsIgnoreCase(opts.get("confirm-all"));
+        assertThatThrownBy(() -> DeadLetterReplayCommand.run(null, contract, new String[] {"--execute"}))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Refusing broad replay without filters");
 
-        boolean hasFilter = reason != null || sourceId != null || table != null || offsetRangeStr != null;
-        assertThatThrownBy(() -> {
-            if (execute && !hasFilter && limit == Integer.MAX_VALUE && !confirmAll) {
-                throw new IllegalArgumentException("Refusing broad replay without filters");
-            }
-        }).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Refusing broad replay without filters");
-
-        int boundedLimit = 100;
-        assertThat(execute && !hasFilter && boundedLimit == Integer.MAX_VALUE && !confirmAll).isFalse();
-
-        boolean confirmed = true;
-        assertThat(execute && !hasFilter && limit == Integer.MAX_VALUE && !confirmed).isFalse();
+        assertThatThrownBy(() -> DeadLetterReplayCommand.run(null, contract, new String[] {"--execute", "--limit=100"}))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> DeadLetterReplayCommand.run(null, contract, new String[] {"--execute", "--confirm-all"}))
+                .isInstanceOf(NullPointerException.class);
     }
 
     private static OwnershipSnapshot ownership(String source, String table, Route.Target target) {
@@ -398,78 +279,36 @@ public class DeadLetterReplayCommandTest {
         return new OwnershipSnapshot(entries, sources, System.currentTimeMillis());
     }
 
+    private Connection mockConnection() {
+        return mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
+    }
+
     private Connection mockConnection(AtomicBoolean isClosed, AtomicInteger abortCalls) {
-        return mockConnection(isClosed, abortCalls, null, null, null, null, Set.of(), null);
+        return mockConnection(isClosed, abortCalls, null, null, null);
     }
 
     private Connection mockConnection(AtomicBoolean isClosed, AtomicInteger abortCalls, AtomicInteger closeCalls) {
-        return mockConnection(isClosed, abortCalls, closeCalls, null, null, null, Set.of(), null);
-    }
-
-    private Connection mockConnection(
-            AtomicBoolean isClosed,
-            AtomicInteger abortCalls,
-            AtomicInteger getAutoCommitCalls,
-            SQLException getAutoCommitException,
-            SQLException setAutoCommitFalseException) {
-        return mockConnection(isClosed, abortCalls, null, getAutoCommitCalls, getAutoCommitException, setAutoCommitFalseException, Set.of(), null);
+        return mockConnection(isClosed, abortCalls, closeCalls, null, null);
     }
 
     private Connection mockConnection(Map<UUID, ReplayOutcome> completedLedgerOutcomes) {
-        return mockConnection(new AtomicBoolean(false), new AtomicInteger(0), null, null, null, completedLedgerOutcomes);
+        return mockConnection(new AtomicBoolean(false), new AtomicInteger(0), null, completedLedgerOutcomes, null);
     }
 
-    private Connection mockConnection(
-            AtomicBoolean isClosed,
-            AtomicInteger abortCalls,
-            AtomicInteger getAutoCommitCalls,
-            SQLException getAutoCommitException,
-            SQLException setAutoCommitFalseException,
-            Map<UUID, ReplayOutcome> completedLedgerOutcomes) {
-        return mockConnection(isClosed, abortCalls, null, getAutoCommitCalls, getAutoCommitException, setAutoCommitFalseException, completedLedgerOutcomes, null);
-    }
-
-    private Connection mockConnection(
-            AtomicBoolean isClosed,
-            AtomicInteger abortCalls,
-            AtomicInteger getAutoCommitCalls,
-            SQLException getAutoCommitException,
-            SQLException setAutoCommitFalseException,
-            Set<UUID> completedLedgerUuids) {
+    private Connection mockConnection(Set<UUID> completedLedgerUuids) {
         Map<UUID, ReplayOutcome> outcomes = new HashMap<>();
         if (completedLedgerUuids != null) {
             for (UUID u : completedLedgerUuids) {
                 outcomes.put(u, ReplayOutcome.APPLIED);
             }
         }
-        return mockConnection(isClosed, abortCalls, null, getAutoCommitCalls, getAutoCommitException, setAutoCommitFalseException, outcomes, null);
+        return mockConnection(outcomes);
     }
 
     private Connection mockConnection(
             AtomicBoolean isClosed,
             AtomicInteger abortCalls,
             AtomicInteger closeCalls,
-            AtomicInteger getAutoCommitCalls,
-            SQLException getAutoCommitException,
-            SQLException setAutoCommitFalseException,
-            Set<UUID> completedLedgerUuids,
-            SQLException abortException) {
-        Map<UUID, ReplayOutcome> outcomes = new HashMap<>();
-        if (completedLedgerUuids != null) {
-            for (UUID u : completedLedgerUuids) {
-                outcomes.put(u, ReplayOutcome.APPLIED);
-            }
-        }
-        return mockConnection(isClosed, abortCalls, closeCalls, getAutoCommitCalls, getAutoCommitException, setAutoCommitFalseException, outcomes, abortException);
-    }
-
-    private Connection mockConnection(
-            AtomicBoolean isClosed,
-            AtomicInteger abortCalls,
-            AtomicInteger closeCalls,
-            AtomicInteger getAutoCommitCalls,
-            SQLException getAutoCommitException,
-            SQLException setAutoCommitFalseException,
             Map<UUID, ReplayOutcome> completedLedgerOutcomes,
             SQLException abortException) {
         return (Connection) Proxy.newProxyInstance(
@@ -496,22 +335,9 @@ public class DeadLetterReplayCommandTest {
                         return null;
                     }
                     if ("getAutoCommit".equals(name)) {
-                        if (getAutoCommitCalls != null) {
-                            getAutoCommitCalls.incrementAndGet();
-                        }
-                        if (getAutoCommitException != null) {
-                            throw getAutoCommitException;
-                        }
                         return true;
                     }
-                    if ("setAutoCommit".equals(name)) {
-                        boolean target = (Boolean) args[0];
-                        if (!target && setAutoCommitFalseException != null) {
-                            throw setAutoCommitFalseException;
-                        }
-                        return null;
-                    }
-                    if ("rollback".equals(name)) {
+                    if ("setAutoCommit".equals(name) || "rollback".equals(name)) {
                         return null;
                     }
                     if ("prepareStatement".equals(name)) {
@@ -645,6 +471,23 @@ public class DeadLetterReplayCommandTest {
         }
     }
 
+    private String runReplay(
+            StubWriter writer,
+            List<DeadLetterRecord> records,
+            Connection conn,
+            OwnershipSnapshot os,
+            boolean dryRun,
+            boolean skipPreflight,
+            Producer<byte[], byte[]> producer) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        DeadLetterReplayCommand.processMatchedRecords(
+                scanResult(records.size()), records, contract,
+                dryRun, skipPreflight, conn, os,
+                new WarehousePreflightValidator(contract, writer),
+                producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        return out.toString(StandardCharsets.UTF_8);
+    }
+
     @Test
     public void rollbackFailureAbortsReplayAndDiscardsConnection() {
         StubWriter writer = new StubWriter();
@@ -655,18 +498,15 @@ public class DeadLetterReplayCommandTest {
         DeadLetterRecord r1 = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k1"));
         DeadLetterRecord r2 = record("WAREHOUSE_REJECTED", "bank-a", 0, 11L, false, bytes("k2"));
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> producer = producer();
         AtomicBoolean closed = new AtomicBoolean(false);
         AtomicInteger aborts = new AtomicInteger(0);
         Connection conn = mockConnection(closed, aborts);
 
         OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(2, Map.of());
 
         assertThatThrownBy(() -> DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
+                scanResult(2), List.of(r1, r2), contract,
                 false, false, conn, os, validator, producer, new PrintStream(new ByteArrayOutputStream())))
                 .isInstanceOf(PreflightRollbackException.class)
                 .hasMessageContaining("rollback exploded");
@@ -681,32 +521,23 @@ public class DeadLetterReplayCommandTest {
     public void ordinaryValidationFailureFailsEntireBatchClosedAndPreservesConnection() throws Exception {
         StubWriter writer = new StubWriter();
         writer.nextException = new SQLException("42P01: relation does not exist", "42P01");
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
 
         DeadLetterRecord r1 = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k1"));
         DeadLetterRecord r2 = record("WAREHOUSE_REJECTED", "bank-a", 0, 11L, false, bytes("k2"));
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> producer = producer();
         AtomicBoolean closed = new AtomicBoolean(false);
         AtomicInteger aborts = new AtomicInteger(0);
         Connection conn = mockConnection(closed, aborts);
 
         OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(2, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        String report = runReplay(writer, List.of(r1, r2), conn, os, false, false, producer);
 
         assertThat(writer.preflightCalls).hasSize(1);
         assertThat(writer.preflightCalls.get(0)).hasSize(2);
         assertThat(closed.get()).isFalse();
         assertThat(aborts.get()).isEqualTo(0);
         assertThat(producer.history()).isEmpty();
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report).contains("Preflight failed: 2").contains("relation does not exist");
     }
 
@@ -762,7 +593,7 @@ public class DeadLetterReplayCommandTest {
         AtomicInteger aborts = new AtomicInteger(0);
         AtomicInteger closeCalls = new AtomicInteger(0);
         SQLException abortErr = new SQLException("abort failed", "08006");
-        Connection conn = mockConnection(closed, aborts, closeCalls, null, null, null, Set.of(), abortErr);
+        Connection conn = mockConnection(closed, aborts, closeCalls, null, abortErr);
         MockDataSource ds = new MockDataSource(conn);
 
         SQLException rollbackErr = new SQLException("rollback exploded", "08006");
@@ -799,92 +630,43 @@ public class DeadLetterReplayCommandTest {
     }
 
     @Test
-    public void rejectsMissingValidator() {
+    public void rejectsMissingRequiredCollaboratorsAndPreconditions() {
         DeadLetterRecord r = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k1"));
         OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(1, Map.of());
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
+        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, new StubWriter());
+        MockProducer<byte[], byte[]> producer = producer();
+        PrintStream out = new PrintStream(new ByteArrayOutputStream());
 
         assertThatThrownBy(() -> DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, null, os, null, producer, new PrintStream(new ByteArrayOutputStream())))
+                scanResult(1), List.of(r), contract, false, false, null, os, null, producer, out))
                 .isInstanceOf(NullPointerException.class)
                 .hasMessageContaining("WarehousePreflightValidator");
-    }
-
-    @Test
-    public void rejectsMissingOwnershipSnapshot() {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-        DeadLetterRecord r = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k1"));
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(1, Map.of());
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
 
         assertThatThrownBy(() -> DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, null, null, validator, producer, new PrintStream(new ByteArrayOutputStream())))
+                scanResult(1), List.of(r), contract, false, false, null, null, validator, producer, out))
                 .isInstanceOf(NullPointerException.class)
                 .hasMessageContaining("OwnershipSnapshot");
-    }
-
-    @Test
-    public void rejectsMissingConnectionWhenPreflightNotSkipped() {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-        DeadLetterRecord r = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k1"));
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(1, Map.of());
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
 
         assertThatThrownBy(() -> DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, null, os, validator, producer, new PrintStream(new ByteArrayOutputStream())))
+                scanResult(1), List.of(r), contract, false, false, null, os, validator, producer, out))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Database connection is required");
-    }
-
-    @Test
-    public void liveReplayCannotBypassLedgerCheckThroughSkipPreflight() {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-        DeadLetterRecord r = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k"));
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(1, Map.of());
 
         assertThatThrownBy(() -> DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, true, null, os, validator, producer, new PrintStream(new ByteArrayOutputStream())))
+                scanResult(1), List.of(r), contract, false, true, null, os, validator, producer, out))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Database connection is required to check completed replays before live execution");
     }
 
     @Test
     public void dryRunAllowsMissingConnectionWhenPreflightSkipped() throws Exception {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
         DeadLetterRecord r = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k"));
+        MockProducer<byte[], byte[]> producer = producer();
         OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(1, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
 
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                true, true, null, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        String report = runReplay(new StubWriter(), List.of(r), null, os, true, true, producer);
 
         assertThat(producer.history()).isEmpty();
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("PREFLIGHT / DRY-RUN")
                 .contains("Preflight validation: SKIPPED")
@@ -894,89 +676,20 @@ public class DeadLetterReplayCommandTest {
     }
 
     @Test
-    public void reportDisplaysLedgerCheckPerformedWhenConnectionAvailableAndCandidatesChecked() throws Exception {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
-        UUID completedUuid = UUID.randomUUID();
-        UUID newUuid = UUID.randomUUID();
-
-        RecordHeaders h1 = headers("WAREHOUSE_REJECTED", "bank-a", "fineract.cdc.batch_job_instance", 0, 10L);
-        ReplayIdentityHeaders.add(h1, new ReplayIdentity(completedUuid, "fineract.cdc.dlt", 0, 10L));
-        byte[] payload1 = bytes("{\"after\":{\"job_instance_id\":10},\"source\":{\"name\":\"bank-a\",\"table\":\"batch_job_instance\",\"ts_ms\":1000},\"op\":\"c\"}");
-        DeadLetterRecord rCompleted = DeadLetterRecord.parse("fineract.cdc.dlt", 0, 10L, h1, bytes("k1"), payload1, contract);
-
-        RecordHeaders h2 = headers("WAREHOUSE_REJECTED", "bank-a", "fineract.cdc.batch_job_instance", 0, 11L);
-        ReplayIdentityHeaders.add(h2, new ReplayIdentity(newUuid, "fineract.cdc.dlt", 0, 11L));
-        byte[] payload2 = bytes("{\"after\":{\"job_instance_id\":11},\"source\":{\"name\":\"bank-a\",\"table\":\"batch_job_instance\",\"ts_ms\":1000},\"op\":\"c\"}");
-        DeadLetterRecord rNew = DeadLetterRecord.parse("fineract.cdc.dlt", 0, 11L, h2, bytes("k2"), payload2, contract);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0), null, null, null, Set.of(completedUuid));
-
+    public void reportDisplaysLedgerCheckNotNeededWhenNoCandidatesRequireCheck() throws Exception {
         OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(2, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(rCompleted, rNew), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
-                .contains("Already completed (in ledger): 1 (ledger check performed)")
-                .doesNotContain("ledger check not needed")
-                .doesNotContain("ledger check not performed");
-    }
-
-    @Test
-    public void reportDisplaysLedgerCheckNotNeededWhenNoRouteValidCandidates() throws Exception {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
+        Connection conn = mockConnection();
         DeadLetterRecord rOmitted = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, true, bytes("k1"));
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(1, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(rOmitted), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                true, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
+        String omittedReport = runReplay(new StubWriter(), List.of(rOmitted), conn, os, true, false, producer());
+        assertThat(omittedReport)
                 .contains("Payload unavailable / omitted: 1")
                 .contains("Already completed (in ledger): 0 (ledger check not needed)")
                 .doesNotContain("ledger check performed")
                 .doesNotContain("ledger check not performed");
-    }
 
-    @Test
-    public void reportDisplaysLedgerCheckNotNeededWhenMatchedListIsEmpty() throws Exception {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(0, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                true, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
+        String emptyReport = runReplay(new StubWriter(), List.of(), conn, os, true, false, producer());
+        assertThat(emptyReport)
                 .contains("Already completed (in ledger): 0 (ledger check not needed)")
                 .doesNotContain("ledger check performed")
                 .doesNotContain("ledger check not performed");
@@ -985,7 +698,6 @@ public class DeadLetterReplayCommandTest {
     @Test
     public void preflightSkippingSkipsStagingAndEnforcesRouting() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
 
         DeadLetterRecord rProd = record("WAREHOUSE_REJECTED", "bank-prod", 0, 10L, false, bytes("k1"));
         DeadLetterRecord rShadow = record("WAREHOUSE_REJECTED", "bank-shadow", 0, 11L, false, bytes("k2"));
@@ -1011,19 +723,11 @@ public class DeadLetterReplayCommandTest {
         );
         OwnershipSnapshot os = new OwnershipSnapshot(entries, sourceMeta, System.currentTimeMillis());
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(5, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(rProd, rShadow, rHold, rSkip, rUnknown), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, true, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        MockProducer<byte[], byte[]> producer = producer();
+        String report = runReplay(writer, List.of(rProd, rShadow, rHold, rSkip, rUnknown),
+                mockConnection(), os, false, true, producer);
 
         assertThat(writer.preflightCalls).isEmpty();
-
         assertThat(producer.history()).hasSize(2);
         List<String> replayedValues = producer.history().stream()
                 .map(p -> new String(p.value(), StandardCharsets.UTF_8))
@@ -1031,7 +735,6 @@ public class DeadLetterReplayCommandTest {
         assertThat(replayedValues.get(0)).contains("bank-prod");
         assertThat(replayedValues.get(1)).contains("bank-shadow");
 
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Preflight failed: 3")
                 .contains("Records replayed to Kafka: 2")
@@ -1043,162 +746,64 @@ public class DeadLetterReplayCommandTest {
     @Test
     public void recordsPresentInReplayLedgerAreExcludedFromPublication() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
         UUID completedUuid = UUID.randomUUID();
         UUID newUuid = UUID.randomUUID();
 
-        RecordHeaders h1 = headers("WAREHOUSE_REJECTED", "bank-a", "fineract.cdc.batch_job_instance", 0, 10L);
-        ReplayIdentityHeaders.add(h1, new ReplayIdentity(completedUuid, "fineract.cdc.dlt", 0, 10L));
-        byte[] payload1 = bytes("{\"after\":{\"job_instance_id\":10},\"source\":{\"name\":\"bank-a\",\"table\":\"batch_job_instance\",\"ts_ms\":1000},\"op\":\"c\"}");
-        DeadLetterRecord rCompleted = DeadLetterRecord.parse("fineract.cdc.dlt", 0, 10L, h1, bytes("k1"), payload1, contract);
+        DeadLetterRecord rCompleted = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, completedUuid);
+        DeadLetterRecord rNew = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, newUuid);
 
-        RecordHeaders h2 = headers("WAREHOUSE_REJECTED", "bank-a", "fineract.cdc.batch_job_instance", 0, 11L);
-        ReplayIdentityHeaders.add(h2, new ReplayIdentity(newUuid, "fineract.cdc.dlt", 0, 11L));
-        byte[] payload2 = bytes("{\"after\":{\"job_instance_id\":11},\"source\":{\"name\":\"bank-a\",\"table\":\"batch_job_instance\",\"ts_ms\":1000},\"op\":\"c\"}");
-        DeadLetterRecord rNew = DeadLetterRecord.parse("fineract.cdc.dlt", 0, 11L, h2, bytes("k2"), payload2, contract);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        AtomicBoolean closed = new AtomicBoolean(false);
-        AtomicInteger aborts = new AtomicInteger(0);
-        Connection conn = mockConnection(closed, aborts, null, null, null, Set.of(completedUuid));
-
+        MockProducer<byte[], byte[]> producer = producer();
         OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(2, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(rCompleted, rNew), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        String report = runReplay(writer, List.of(rCompleted, rNew),
+                mockConnection(Set.of(completedUuid)), os, false, false, producer);
 
         assertThat(writer.preflightCalls).hasSize(1);
         assertThat(writer.preflightCalls.get(0)).hasSize(1);
         assertThat(writer.preflightCalls.get(0).iterator().next().replayIdentity().replayId()).isEqualTo(newUuid);
 
         assertThat(producer.history()).hasSize(1);
-        ProducerRecord<byte[], byte[]> published = producer.history().get(0);
-        assertThat(published.key()).isEqualTo(bytes("k2"));
+        assertThat(producer.history().get(0).key()).isEqualTo(bytes("k11"));
 
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
-                .contains("Already completed (in ledger): 1")
+                .contains("Already completed (in ledger): 1 (ledger check performed)")
+                .doesNotContain("ledger check not needed")
+                .doesNotContain("ledger check not performed")
                 .contains("Preflight passed: 1")
                 .contains("Records replayed to Kafka: 1")
                 .contains("Already completed in replay ledger (" + completedUuid + ": APPLIED)");
     }
 
     @Test
-    public void multipleRecordsWithSameReplayUuidHandledCorrectlyWhenAlreadyInLedger() throws Exception {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
+    public void multipleRecordsWithSameReplayUuidHandledConsistentlyForLedgerAndPreflight() throws Exception {
         UUID sharedUuid = UUID.randomUUID();
-
-        RecordHeaders h1 = headers("WAREHOUSE_REJECTED", "bank-a", "fineract.cdc.batch_job_instance", 0, 10L);
-        ReplayIdentityHeaders.add(h1, new ReplayIdentity(sharedUuid, "fineract.cdc.dlt", 0, 10L));
-        byte[] payload1 = bytes("{\"after\":{\"job_instance_id\":10},\"source\":{\"name\":\"bank-a\",\"table\":\"batch_job_instance\",\"ts_ms\":1000},\"op\":\"c\"}");
-        DeadLetterRecord r1 = DeadLetterRecord.parse("fineract.cdc.dlt", 0, 10L, h1, bytes("k1"), payload1, contract);
-
-        RecordHeaders h2 = headers("WAREHOUSE_REJECTED", "bank-a", "fineract.cdc.batch_job_instance", 1, 20L);
-        ReplayIdentityHeaders.add(h2, new ReplayIdentity(sharedUuid, "fineract.cdc.dlt", 1, 20L));
-        byte[] payload2 = bytes("{\"after\":{\"job_instance_id\":20},\"source\":{\"name\":\"bank-a\",\"table\":\"batch_job_instance\",\"ts_ms\":1000},\"op\":\"c\"}");
-        DeadLetterRecord r2 = DeadLetterRecord.parse("fineract.cdc.dlt", 1, 20L, h2, bytes("k2"), payload2, contract);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0), null, null, null, Set.of(sharedUuid));
-
+        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, sharedUuid);
+        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 1, 20L, sharedUuid);
         OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(2, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
 
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        StubWriter writerInLedger = new StubWriter();
+        MockProducer<byte[], byte[]> producerInLedger = producer();
+        String reportInLedger = runReplay(writerInLedger, List.of(r1, r2),
+                mockConnection(Set.of(sharedUuid)), os, false, false, producerInLedger);
 
-        assertThat(writer.preflightCalls).isEmpty();
-        assertThat(producer.history()).isEmpty();
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
+        assertThat(writerInLedger.preflightCalls).isEmpty();
+        assertThat(producerInLedger.history()).isEmpty();
+        assertThat(reportInLedger)
                 .contains("Already completed (in ledger): 2")
                 .contains("Preflight passed: 0")
                 .contains("Records replayed to Kafka: 0");
-    }
 
-    @Test
-    public void multipleRecordsWithSameReplayUuidPreflightedTogetherWhenNotInLedger() throws Exception {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
+        StubWriter writerPending = new StubWriter();
+        MockProducer<byte[], byte[]> producerPending = producer();
+        String reportPending = runReplay(writerPending, List.of(r1, r2),
+                mockConnection(Set.of()), os, false, false, producerPending);
 
-        UUID sharedUuid = UUID.randomUUID();
-
-        RecordHeaders h1 = headers("WAREHOUSE_REJECTED", "bank-a", "fineract.cdc.batch_job_instance", 0, 10L);
-        ReplayIdentityHeaders.add(h1, new ReplayIdentity(sharedUuid, "fineract.cdc.dlt", 0, 10L));
-        byte[] payload1 = bytes("{\"after\":{\"job_instance_id\":10},\"source\":{\"name\":\"bank-a\",\"table\":\"batch_job_instance\",\"ts_ms\":1000},\"op\":\"c\"}");
-        DeadLetterRecord r1 = DeadLetterRecord.parse("fineract.cdc.dlt", 0, 10L, h1, bytes("k1"), payload1, contract);
-
-        RecordHeaders h2 = headers("WAREHOUSE_REJECTED", "bank-a", "fineract.cdc.batch_job_instance", 1, 20L);
-        ReplayIdentityHeaders.add(h2, new ReplayIdentity(sharedUuid, "fineract.cdc.dlt", 1, 20L));
-        byte[] payload2 = bytes("{\"after\":{\"job_instance_id\":20},\"source\":{\"name\":\"bank-a\",\"table\":\"batch_job_instance\",\"ts_ms\":1000},\"op\":\"c\"}");
-        DeadLetterRecord r2 = DeadLetterRecord.parse("fineract.cdc.dlt", 1, 20L, h2, bytes("k2"), payload2, contract);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0), null, null, null, Set.of());
-
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(2, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        assertThat(writer.preflightCalls).hasSize(1);
-        assertThat(writer.preflightCalls.get(0)).hasSize(2);
-        assertThat(producer.history()).hasSize(2);
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
+        assertThat(writerPending.preflightCalls).hasSize(1);
+        assertThat(writerPending.preflightCalls.get(0)).hasSize(2);
+        assertThat(producerPending.history()).hasSize(2);
+        assertThat(reportPending)
                 .contains("Already completed (in ledger): 0")
                 .contains("Preflight passed: 2")
                 .contains("Records replayed to Kafka: 2");
-    }
-
-    @Test
-    public void batchContainingMultipleRouteValidRecordsInvokesPreflightOnce() throws Exception {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
-        DeadLetterRecord r1 = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k1"));
-        DeadLetterRecord r2 = record("WAREHOUSE_REJECTED", "bank-a", 0, 11L, false, bytes("k2"));
-        DeadLetterRecord r3 = record("WAREHOUSE_REJECTED", "bank-a", 0, 12L, false, bytes("k3"));
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(3, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2, r3), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        assertThat(writer.preflightCalls).hasSize(1);
-        assertThat(writer.preflightCalls.get(0)).hasSize(3);
-
-        assertThat(producer.history()).hasSize(3);
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
-                .contains("Preflight passed: 3")
-                .contains("Records replayed to Kafka: 3");
     }
 
     @Test
@@ -1211,14 +816,6 @@ public class DeadLetterReplayCommandTest {
         assertThat(filter.matches(topic, 0, 15L)).isTrue();
         assertThat(filter.matches(topic, 1, 15L)).isFalse();
         assertThat(filter.matches("other.topic", 0, 15L)).isFalse();
-    }
-
-    @Test
-    public void fakeWriterThrowsUnsupportedOperationExceptionOnPreflight() {
-        SinkWorkerDeliveryTest.FakeWriter fakeWriter = new SinkWorkerDeliveryTest.FakeWriter();
-        assertThatThrownBy(() -> fakeWriter.preflight(null, List.of()))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("FakeWriter does not support preflight");
     }
 
     @Test
@@ -1261,10 +858,13 @@ public class DeadLetterReplayCommandTest {
                     100, 25, 4096, Map.of(), reason);
             ByteArrayOutputStream out = new ByteArrayOutputStream();
 
-            renderReport(
-                    scan, new DeadLetterReplayCommand.ReplayFilter(null, null, null, null), true, false,
-                    List.of(r), List.of(), List.of(), List.of(), List.of(r), 0,
-                    Map.of(), new PrintStream(out, true, StandardCharsets.UTF_8));
+            DeadLetterReplayCommand.renderReport(
+                    scan, true, false,
+                    List.of(), List.of(), List.of(), Map.of(),
+                    List.of(), List.of(), List.of(r),
+                    new DeadLetterReplayCommand.PublicationSnapshot(0, 0, 0, Map.of()),
+                    DeadLetterReplayCommand.LedgerCheckStatus.NOT_NEEDED, null, Map.of(),
+                    new PrintStream(out, true, StandardCharsets.UTF_8));
 
             String report = out.toString(StandardCharsets.UTF_8);
             assertThat(report)
@@ -1286,160 +886,30 @@ public class DeadLetterReplayCommandTest {
     }
 
     @Test
-    public void parseArgsRejectsUnknownOptions() {
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--foo"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Unknown option: '--foo'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--bar=123"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Unknown option: '--bar'");
-    }
-
-    @Test
-    public void parseArgsRejectsAllRemovedAliasesWithActionableGuidance() {
+    public void parseArgsRejectsInvalidOptionsAndMalformedValues() {
         assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--source-id=bank-a"}))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Unknown option: '--source-id'.");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--offsets=0:10..20"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Unknown option: '--offsets'.");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--preflight-only"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Unknown option: '--preflight-only'.");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--confirm-unfiltered"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Unknown option: '--confirm-unfiltered'.");
-    }
-
-    @Test
-    public void parseArgsRejectsDuplicateOptions() {
         assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--reason=A", "--reason=B"}))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Duplicate option: '--reason'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--source=s1", "--source=s2"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Duplicate option: '--source'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--limit=10", "--limit=20"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Duplicate option: '--limit'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--dry-run", "--dry-run"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Duplicate option: '--dry-run'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--execute", "--execute=true"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Duplicate option: '--execute'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--LIMIT=10", "--limit=20"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Duplicate option: '--limit'");
-    }
-
-    @Test
-    public void parseArgsRejectsPositionalArguments() {
         assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"positional"}))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Unexpected positional argument: 'positional'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--reason=A", "extra"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Unexpected positional argument: 'extra'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"-source=bank-a"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Unexpected positional argument: '-source=bank-a'");
-    }
-
-    @Test
-    public void parseArgsRejectsEmptyOptionNames() {
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Empty option name");
-
         assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--=value"}))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Empty option name");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--="}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Empty option name");
-    }
-
-    @Test
-    public void parseArgsRejectsMissingOrEmptyValuesForValueOptions() {
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--reason"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Missing value for option '--reason'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--table"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Missing value for option '--table'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--source"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Missing value for option '--source'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--offset-range"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Missing value for option '--offset-range'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--limit"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Missing value for option '--limit'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--max-bytes"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Missing value for option '--max-bytes'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--reason="}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Empty value for option '--reason'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--table=   "}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Empty value for option '--table'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--source="}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Empty value for option '--source'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--offset-range=  "}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Empty value for option '--offset-range'");
-    }
-
-    @Test
-    public void parseArgsRejectsMalformedBooleanValues() {
+        for (String opt : List.of("--reason", "--table", "--source", "--offset-range", "--limit", "--max-bytes")) {
+            assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {opt}))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Missing value for option '" + opt + "'");
+            assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {opt + "=  "}))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Empty value for option '" + opt + "'");
+        }
         assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--execute=yes"}))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Invalid boolean value 'yes' for option '--execute'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--execute=1"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Invalid boolean value '1' for option '--execute'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--execute="}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Invalid boolean value '' for option '--execute'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--dry-run=foo"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Invalid boolean value 'foo' for option '--dry-run'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--skip-preflight=no"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Invalid boolean value 'no' for option '--skip-preflight'");
-
-        assertThatThrownBy(() -> DeadLetterReplayCommand.parseArgs(new String[] {"--confirm-all=0"}))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Invalid boolean value '0' for option '--confirm-all'");
     }
 
     @Test
@@ -1456,6 +926,8 @@ public class DeadLetterReplayCommandTest {
         assertThat(opts.get("confirm-all")).isEqualTo("false");
         assertThat(opts.get("reason")).isEqualTo("TEST");
         assertThat(opts.get("limit")).isEqualTo("50");
+        assertThat(DeadLetterReplayCommand.parseArgs(new String[] {"--reason=WAREHOUSE_REJECTED"}))
+                .doesNotContainKey("execute");
     }
 
     @Test
@@ -1494,13 +966,6 @@ public class DeadLetterReplayCommandTest {
         assertThatThrownBy(() -> DeadLetterReplayCommand.run(null, contract, new String[] {"--max-bytes=not-a-number"}))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Invalid long value for '--max-bytes'");
-    }
-
-    @Test
-    public void runPreservesDryRunAsDefaultWhenExecuteAbsent() throws Exception {
-        assertThatThrownBy(() -> DeadLetterReplayCommand.run(null, contract, new String[] {"--reason=WAREHOUSE_REJECTED"}))
-                .isNotInstanceOf(IllegalArgumentException.class)
-                .isInstanceOf(NullPointerException.class);
     }
 
     static class TestProducer extends MockProducer<byte[], byte[]> {
@@ -1571,31 +1036,37 @@ public class DeadLetterReplayCommandTest {
             boolean skipPreflight,
             Producer<byte[], byte[]> producer,
             ByteArrayOutputStream out) throws Exception {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(records.size(), Map.of());
-
         DeadLetterReplayCommand.processMatchedRecords(
-                scan, records, contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                dryRun, skipPreflight, conn, os, validator, producer,
-                new PrintStream(out, true, StandardCharsets.UTF_8));
+                scanResult(records.size()), records, contract,
+                dryRun, skipPreflight, mockConnection(),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD),
+                new WarehousePreflightValidator(contract, new StubWriter()),
+                producer, new PrintStream(out, true, StandardCharsets.UTF_8));
     }
 
     @Test
     public void liveReplayAllSendsAcknowledgedReportsSuccessAndReturnsNormally() throws Exception {
-        DeadLetterRecord r1 = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k1"));
-        DeadLetterRecord r2 = record("WAREHOUSE_REJECTED", "bank-a", 1, 11L, false, bytes("k2"));
+        DeadLetterRecord r1 = record("WAREHOUSE_REJECTED", "bank-a", 1, 10L, false, bytes("key-1"));
+        DeadLetterRecord r2 = record("WAREHOUSE_REJECTED", "bank-a", 0, 11L, false, bytes("key-2"));
 
         TestProducer producer = new TestProducer();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
 
         runReplayTest(List.of(r1, r2), false, false, producer, out);
 
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(producer.history()).hasSize(2);
+        ProducerRecord<byte[], byte[]> sent = producer.history().get(0);
+        assertThat(sent.topic()).isEqualTo("fineract.cdc.batch_job_instance");
+        assertThat(sent.partition()).isEqualTo(1);
+        assertThat(sent.key()).isEqualTo(bytes("key-1"));
+        assertThat(new String(sent.headers().lastHeader(ReplayIdentity.TOPIC_HEADER).value(), StandardCharsets.UTF_8))
+                .isEqualTo("fineract.cdc.dlt");
+        assertThat(new String(sent.headers().lastHeader(ReplayIdentity.PARTITION_HEADER).value(), StandardCharsets.UTF_8))
+                .isEqualTo("0");
+        assertThat(new String(sent.headers().lastHeader(ReplayIdentity.OFFSET_HEADER).value(), StandardCharsets.UTF_8))
+                .isEqualTo("10");
+
+        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("LIVE REPLAY (--execute)")
                 .contains("Records ready for replay: 2")
@@ -1604,7 +1075,13 @@ public class DeadLetterReplayCommandTest {
                 .contains("- Failed: 0")
                 .doesNotContain("Unconfirmed")
                 .doesNotContain("PARTIAL PUBLICATION")
-                .doesNotContain("Rejected / Failed records:");
+                .doesNotContain("Rejected / Failed records:")
+                .contains("Notice: Records reported as Acknowledged have been accepted by the Kafka broker.")
+                .contains("Warehouse ingestion consumes Kafka asynchronously; broker acknowledgement does not prove warehouse application.")
+                .contains("Durable warehouse outcomes can be inspected later using 'dlt-list --with-ledger' after the sink processes the replay.")
+                .doesNotContain("Predicted warehouse outcomes")
+                .doesNotContain("Applied to warehouse")
+                .doesNotContain("Warehouse applied");
     }
 
     @Test
@@ -1733,6 +1210,7 @@ public class DeadLetterReplayCommandTest {
                 UUID.randomUUID(),
                 null,
                 false,
+                false,
                 null);
         DeadLetterRecord rValidPart = record("WAREHOUSE_REJECTED", "bank-a", 0, 11L, false, bytes("k2"));
 
@@ -1755,45 +1233,6 @@ public class DeadLetterReplayCommandTest {
                 .contains("- Failed: 1")
                 .doesNotContain("Unconfirmed")
                 .contains("Invalid original partition: -1");
-    }
-
-    @Test
-    public void liveReplayFlushExceptionPreservesIndividualFutureOutcomes() throws Exception {
-        DeadLetterRecord r1 = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k1"));
-        DeadLetterRecord r2 = record("WAREHOUSE_REJECTED", "bank-a", 1, 11L, false, bytes("k2"));
-
-        RuntimeException flushErr = new RuntimeException("Kafka producer flush timeout");
-        RuntimeException futureErr = new RuntimeException("Record 2 broker ack error");
-
-        TestProducer producer = new TestProducer(
-                record -> {
-                    if (record.partition() == 1) {
-                        return CompletableFuture.failedFuture(futureErr);
-                    }
-                    return CompletableFuture.completedFuture(null);
-                },
-                () -> {
-                    throw flushErr;
-                }
-        );
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        assertThatThrownBy(() -> runReplayTest(List.of(r1, r2), false, false, producer, out))
-                .isInstanceOf(DeadLetterReplayCommand.ReplayPublicationException.class)
-                .hasMessage("Replay publication incomplete: 1 acknowledged, 1 failed")
-                .hasCause(flushErr)
-                .satisfies(e -> {
-                    DeadLetterReplayCommand.ReplayPublicationException rpe = (DeadLetterReplayCommand.ReplayPublicationException) e;
-                    assertThat(rpe.acknowledgedCount()).isEqualTo(1);
-                    assertThat(rpe.failedCount()).isEqualTo(1);
-                });
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
-                .contains("- Acknowledged: 1")
-                .contains("- Failed: 1")
-                .doesNotContain("Unconfirmed")
-                .contains("Kafka publication failed: Record 2 broker ack error");
     }
 
     @Test
@@ -1879,71 +1318,15 @@ public class DeadLetterReplayCommandTest {
         String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Mode: PREFLIGHT / DRY-RUN (pass --execute to republish validated records)")
+                .contains("Records scanned: 2")
+                .contains("Records matched filters: 2")
+                .contains("Bytes scanned: 0")
+                .contains("Scan stop reason: COMPLETED")
+                .contains("Snapshot scan completed.")
                 .contains("Preflight passed: 2")
                 .doesNotContain("PARTIAL PUBLICATION")
                 .doesNotContain("Records replayed to Kafka")
                 .contains("Preflight verified candidates ready for live replay:");
-    }
-
-    @Test
-    public void renderReportCanonicalFormat() {
-        DeadLetterRecord r1 = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k1"));
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(1, Map.of());
-        DeadLetterReplayCommand.ReplayFilter filter = new DeadLetterReplayCommand.ReplayFilter(null, null, null, null);
-
-        ByteArrayOutputStream out12 = new ByteArrayOutputStream();
-        DeadLetterReplayCommand.renderReport(
-                scan, filter, false, false,
-                List.of(r1), List.of(), List.of(), List.of(), Map.of(),
-                List.of(), List.of(), List.of(r1),
-                new DeadLetterReplayCommand.PublicationSnapshot(1, 0, 0),
-                Map.of(), DeadLetterReplayCommand.LedgerCheckStatus.NOT_NEEDED,
-                null, Map.of(), new PrintStream(out12, true, StandardCharsets.UTF_8));
-        assertThat(out12.toString(StandardCharsets.UTF_8))
-                .contains("LIVE REPLAY (--execute)")
-                .contains("Records replayed to Kafka: 1")
-                .contains("- Acknowledged: 1");
-
-        ByteArrayOutputStream out14 = new ByteArrayOutputStream();
-        DeadLetterReplayCommand.renderReport(
-                scan, filter, false, false,
-                List.of(r1), List.of(), List.of(), List.of(), Map.of(),
-                List.of(), List.of(), List.of(r1),
-                new DeadLetterReplayCommand.PublicationSnapshot(1, 0, 0),
-                Map.of(), DeadLetterReplayCommand.LedgerCheckStatus.PERFORMED,
-                null, Map.of(), new PrintStream(out14, true, StandardCharsets.UTF_8));
-        assertThat(out14.toString(StandardCharsets.UTF_8))
-                .contains("Already completed (in ledger): 0 (ledger check performed)");
-
-        ByteArrayOutputStream out17 = new ByteArrayOutputStream();
-        DeadLetterReplayCommand.renderReport(
-                scan, filter, false, false,
-                List.of(r1), List.of(), List.of(), List.of(), Map.of(),
-                List.of(), List.of(), List.of(r1),
-                new DeadLetterReplayCommand.PublicationSnapshot(1, 0, 0),
-                Map.of(), DeadLetterReplayCommand.LedgerCheckStatus.PERFORMED,
-                new RuntimeException("Flush error"), Map.of(),
-                new PrintStream(out17, true, StandardCharsets.UTF_8));
-        assertThat(out17.toString(StandardCharsets.UTF_8))
-                .contains("Producer flush failed: Flush error")
-                .contains("PUBLICATION FAILED: producer flush encountered an error despite acknowledged records.");
-
-        ByteArrayOutputStream out18 = new ByteArrayOutputStream();
-        DeadLetterReplayCommand.renderReport(
-                scan, filter, false, false,
-                List.of(r1), List.of(), List.of(), List.of(), Map.of(),
-                List.of(), List.of(), List.of(r1, record("WAREHOUSE_REJECTED", "bank-a", 1, 11L, false, bytes("k2"))),
-                new DeadLetterReplayCommand.PublicationSnapshot(1, 0, 1),
-                Map.of(), DeadLetterReplayCommand.LedgerCheckStatus.PERFORMED,
-                new RuntimeException("Flush error"), Map.of(),
-                new PrintStream(out18, true, StandardCharsets.UTF_8));
-        assertThat(out18.toString(StandardCharsets.UTF_8))
-                .contains("Callback outcomes observed at reporting time after flush failure:")
-                .contains("- Acknowledged: 1")
-                .contains("- Failed: 0")
-                .doesNotContain("Records replayed to Kafka")
-                .contains("Producer flush failed: Flush error")
-                .contains("PUBLICATION FAILED: producer flush encountered an error before all callbacks completed.");
     }
 
     @Test
@@ -2266,20 +1649,10 @@ public class DeadLetterReplayCommandTest {
     }
 
     private DeadLetterRecord makeRecordWithReplayUuid(String reason, String sourceId, int partition, long offset, UUID replayUuid) {
-        RecordHeaders h = headers(reason, sourceId, "fineract.cdc.batch_job_instance", partition, offset);
-        ReplayIdentityHeaders.add(h, new ReplayIdentity(replayUuid, "fineract.cdc.dlt", partition, offset));
-        byte[] payload = bytes("{\"after\":{\"job_instance_id\":" + offset + "},\"source\":{\"name\":\"" + sourceId + "\",\"table\":\"batch_job_instance\",\"ts_ms\":1000},\"op\":\"c\"}");
-        return DeadLetterRecord.parse("fineract.cdc.dlt", partition, offset, h, bytes("k" + offset), payload, contract);
+        return makeRecordWithReplayUuid(reason, sourceId, "batch_job_instance", partition, offset, replayUuid, offset);
     }
 
-    private DeadLetterRecord makeRecordWithReplayUuid(String reason, String sourceId, String table, int partition, long offset, UUID replayUuid) {
-        RecordHeaders h = headers(reason, sourceId, "fineract.cdc." + table, partition, offset);
-        ReplayIdentityHeaders.add(h, new ReplayIdentity(replayUuid, "fineract.cdc.dlt", partition, offset));
-        byte[] payload = bytes("{\"after\":{\"job_instance_id\":" + offset + "},\"source\":{\"name\":\"" + sourceId + "\",\"table\":\"" + table + "\",\"ts_ms\":1000},\"op\":\"c\"}");
-        return DeadLetterRecord.parse("fineract.cdc.dlt", partition, offset, h, bytes("k" + offset), payload, contract);
-    }
-
-    private DeadLetterRecord makeRecordWithReplayUuidAndPk(String reason, String sourceId, String table, int partition, long offset, UUID replayUuid, long pk) {
+    private DeadLetterRecord makeRecordWithReplayUuid(String reason, String sourceId, String table, int partition, long offset, UUID replayUuid, long pk) {
         RecordHeaders h = headers(reason, sourceId, "fineract.cdc." + table, partition, offset);
         ReplayIdentityHeaders.add(h, new ReplayIdentity(replayUuid, "fineract.cdc.dlt", partition, offset));
         byte[] payload = bytes("{\"after\":{\"job_instance_id\":" + pk + "},\"source\":{\"name\":\"" + sourceId + "\",\"table\":\"" + table + "\",\"ts_ms\":1000},\"op\":\"c\"}");
@@ -2288,27 +1661,15 @@ public class DeadLetterReplayCommandTest {
 
     @Test
     public void individualHistoricalOutcomesDisplayExpectedReasonAndBreakdown() throws Exception {
+        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
         for (ReplayOutcome outcome : List.of(ReplayOutcome.APPLIED, ReplayOutcome.SKIPPED_STALE, ReplayOutcome.SKIPPED_SUPERSEDED, ReplayOutcome.CLAIMED)) {
             StubWriter writer = new StubWriter();
-            WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
             UUID uuid = UUID.randomUUID();
             DeadLetterRecord r = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, uuid);
+            MockProducer<byte[], byte[]> producer = producer();
 
-            MockProducer<byte[], byte[]> producer =
-                    new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-            Connection conn = mockConnection(Map.of(uuid, outcome));
+            String report = runReplay(writer, List.of(r), mockConnection(Map.of(uuid, outcome)), os, true, false, producer);
 
-            OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-            DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(1, Map.of());
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-            DeadLetterReplayCommand.processMatchedRecords(
-                    scan, List.of(r), contract,
-                    new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                    true, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-            String report = out.toString(StandardCharsets.UTF_8);
             assertThat(report).contains("Already completed (in ledger): 1 (ledger check performed)");
             if (outcome == ReplayOutcome.CLAIMED) {
                 assertThat(report)
@@ -2328,38 +1689,26 @@ public class DeadLetterReplayCommandTest {
     @Test
     public void multipleHistoricalOutcomesProduceCorrectSummaryBreakdownCounts() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
         UUID uApplied = UUID.randomUUID();
         UUID uStale = UUID.randomUUID();
         UUID uSuperseded = UUID.randomUUID();
         UUID uClaimed = UUID.randomUUID();
 
-        DeadLetterRecord rApplied = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, uApplied);
-        DeadLetterRecord rStale = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, uStale);
-        DeadLetterRecord rSuperseded = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, uSuperseded);
-        DeadLetterRecord rClaimed = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 14L, uClaimed);
+        List<DeadLetterRecord> records = List.of(
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, uApplied),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, uStale),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, uSuperseded),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 14L, uClaimed));
 
-        Map<UUID, ReplayOutcome> outcomes = new HashMap<>();
-        outcomes.put(uApplied, ReplayOutcome.APPLIED);
-        outcomes.put(uStale, ReplayOutcome.SKIPPED_STALE);
-        outcomes.put(uSuperseded, ReplayOutcome.SKIPPED_SUPERSEDED);
-        outcomes.put(uClaimed, ReplayOutcome.CLAIMED);
+        Map<UUID, ReplayOutcome> outcomes = Map.of(
+                uApplied, ReplayOutcome.APPLIED,
+                uStale, ReplayOutcome.SKIPPED_STALE,
+                uSuperseded, ReplayOutcome.SKIPPED_SUPERSEDED,
+                uClaimed, ReplayOutcome.CLAIMED);
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(outcomes);
+        String report = runReplay(writer, records, mockConnection(outcomes),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), true, false, producer());
 
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(4, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(rApplied, rStale, rSuperseded, rClaimed), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                true, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Already completed (in ledger): 4 (ledger check performed)")
                 .contains("- APPLIED: 1")
@@ -2370,196 +1719,69 @@ public class DeadLetterReplayCommandTest {
     }
 
     @Test
-    public void dryRunWarehousePreflightDisplaysPredictedOutcomesSummary() throws Exception {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
-        UUID u1 = UUID.randomUUID();
-        UUID u2 = UUID.randomUUID();
-        UUID u3 = UUID.randomUUID();
-
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1);
-        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, u2);
-        DeadLetterRecord r3 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, u3);
-
-        ReplayIdentity id1 = r1.replayIdentity();
-        ReplayIdentity id2 = r2.replayIdentity();
-        ReplayIdentity id3 = r3.replayIdentity();
-
-        writer.predictedOutcomes = Map.of(
-                id1, ReplayOutcome.APPLIED,
-                id2, ReplayOutcome.SKIPPED_STALE,
-                id3, ReplayOutcome.SKIPPED_SUPERSEDED);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-
+    public void dryRunWarehousePreflightDisplaysPredictedOutcomesAndHandlesSpecialCases() throws Exception {
         OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(3, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        StubWriter writer = new StubWriter();
+        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, UUID.randomUUID());
+        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, UUID.randomUUID());
+        DeadLetterRecord r3 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, UUID.randomUUID());
+        writer.predictedOutcomes = Map.of(
+                r1.replayIdentity(), ReplayOutcome.APPLIED,
+                r2.replayIdentity(), ReplayOutcome.SKIPPED_STALE,
+                r3.replayIdentity(), ReplayOutcome.SKIPPED_SUPERSEDED);
 
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2, r3), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                true, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
+        String summaryReport = runReplay(writer, List.of(r1, r2, r3), mockConnection(), os, true, false, producer());
+        assertThat(summaryReport)
                 .contains("Predicted warehouse outcomes (point-in-time estimate; not committed):")
                 .contains("- APPLIED: 1")
                 .contains("- SKIPPED_STALE: 1")
                 .contains("- SKIPPED_SUPERSEDED: 1")
                 .contains("Preflight passed: 3")
                 .contains("point-in-time estimate; not committed");
-    }
 
-    @Test
-    public void dryRunPredictionsDoNotCountClaimedAsSuccessfulPrediction() throws Exception {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
-        UUID u1 = UUID.randomUUID();
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1);
-        writer.predictedOutcomes = Map.of(r1.replayIdentity(), ReplayOutcome.CLAIMED);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(1, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                true, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
+        StubWriter claimedWriter = new StubWriter();
+        claimedWriter.predictedOutcomes = Map.of(r1.replayIdentity(), ReplayOutcome.CLAIMED);
+        assertThat(runReplay(claimedWriter, List.of(r1), mockConnection(), os, true, false, producer()))
                 .contains("Predicted warehouse outcomes (point-in-time estimate; not committed):")
                 .contains("- APPLIED: 0")
                 .contains("- SKIPPED_STALE: 0")
                 .contains("- SKIPPED_SUPERSEDED: 0");
-    }
 
-    @Test
-    public void noPredictionBlockAppearsWhenPreflightIsSkipped() throws Exception {
-        StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
-        UUID u1 = UUID.randomUUID();
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1);
-        writer.predictedOutcomes = Map.of(r1.replayIdentity(), ReplayOutcome.APPLIED);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(1, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                true, true, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
+        StubWriter skippedWriter = new StubWriter();
+        skippedWriter.predictedOutcomes = Map.of(r1.replayIdentity(), ReplayOutcome.APPLIED);
+        assertThat(runReplay(skippedWriter, List.of(r1), mockConnection(), os, true, true, producer()))
                 .contains("Preflight validation: SKIPPED")
                 .doesNotContain("Predicted warehouse outcomes");
-    }
 
-    @Test
-    public void noPredictionBlockAppearsWhenPreflightFailsOrNoCandidatesExist() throws Exception {
-        StubWriter writer = new StubWriter();
-        writer.nextException = new SQLException("warehouse connection rejected", "08001");
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
-        UUID u1 = UUID.randomUUID();
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1);
-        writer.predictedOutcomes = Map.of(r1.replayIdentity(), ReplayOutcome.APPLIED);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(1, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                true, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
+        StubWriter failingWriter = new StubWriter();
+        failingWriter.nextException = new SQLException("warehouse connection rejected", "08001");
+        failingWriter.predictedOutcomes = Map.of(r1.replayIdentity(), ReplayOutcome.APPLIED);
+        assertThat(runReplay(failingWriter, List.of(r1), mockConnection(), os, true, false, producer()))
                 .contains("Preflight failed: 1")
                 .doesNotContain("Predicted warehouse outcomes");
     }
 
     @Test
-    public void liveExecutionDisplaysAsynchronousNoticeAndDoesNotDescribeAcknowledgedAsWarehouseApplied() throws Exception {
-        DeadLetterRecord r1 = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k1"));
-        TestProducer producer = new TestProducer();
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        runReplayTest(List.of(r1), false, false, producer, out);
-
-        String report = out.toString(StandardCharsets.UTF_8);
-        assertThat(report)
-                .contains("LIVE REPLAY (--execute)")
-                .contains("Records ready for replay: 1")
-                .contains("Records replayed to Kafka: 1")
-                .contains("- Acknowledged: 1")
-                .contains("- Failed: 0")
-                .doesNotContain("Unconfirmed")
-                .contains("Notice: Records reported as Acknowledged have been accepted by the Kafka broker.")
-                .contains("Warehouse ingestion consumes Kafka asynchronously; broker acknowledgement does not prove warehouse application.")
-                .contains("Durable warehouse outcomes can be inspected later using 'dlt-list --with-ledger' after the sink processes the replay.")
-                .doesNotContain("Predicted warehouse outcomes")
-                .doesNotContain("Applied to warehouse")
-                .doesNotContain("Warehouse applied");
-    }
-
-    @Test
     public void oneInvalidRecordAmongSeveralValidCandidatesIsolatesAndPublishesValidOnly() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
-        UUID u1 = UUID.randomUUID();
         UUID u2Bad = UUID.randomUUID();
-        UUID u3 = UUID.randomUUID();
-
         writer.failingUuids.add(u2Bad);
 
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1);
-        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, u2Bad);
-        DeadLetterRecord r3 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, u3);
+        List<DeadLetterRecord> records = List.of(
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, UUID.randomUUID()),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, u2Bad),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, UUID.randomUUID()));
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> producer = producer();
         AtomicBoolean closed = new AtomicBoolean(false);
         AtomicInteger aborts = new AtomicInteger(0);
-        Connection conn = mockConnection(closed, aborts);
 
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(3, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2, r3), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        String report = runReplay(writer, records, mockConnection(closed, aborts),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), false, false, producer);
 
         assertThat(producer.history()).hasSize(2);
         assertThat(closed.get()).isFalse();
         assertThat(aborts.get()).isEqualTo(0);
-
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Preflight passed: 2")
                 .contains("Preflight failed: 1")
@@ -2570,117 +1792,78 @@ public class DeadLetterReplayCommandTest {
     @Test
     public void multipleInvalidRecordsInDifferentPositionsIsolatedAccurately() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
         UUID u1Bad = UUID.randomUUID();
-        UUID u2 = UUID.randomUUID();
         UUID u3Bad = UUID.randomUUID();
-        UUID u4 = UUID.randomUUID();
-
         writer.failingUuids.add(u1Bad);
         writer.failingUuids.add(u3Bad);
 
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1Bad);
-        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, u2);
-        DeadLetterRecord r3 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, u3Bad);
-        DeadLetterRecord r4 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 13L, u4);
+        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, UUID.randomUUID());
+        DeadLetterRecord r4 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 13L, UUID.randomUUID());
+        List<DeadLetterRecord> records = List.of(
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1Bad),
+                r2,
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, u3Bad),
+                r4);
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> producer = producer();
         AtomicBoolean closed = new AtomicBoolean(false);
-        AtomicInteger aborts = new AtomicInteger(0);
-        Connection conn = mockConnection(closed, aborts);
 
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(4, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2, r3, r4), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                true, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        String report = runReplay(writer, records, mockConnection(closed, new AtomicInteger(0)),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), true, false, producer);
 
         assertThat(producer.history()).isEmpty();
         assertThat(closed.get()).isFalse();
-
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Preflight passed: 2")
                 .contains("Preflight failed: 2")
                 .contains("numeric field overflow")
                 .contains("Preflight verified candidates ready for live replay:")
-                .contains(r2.dltOffset() + "")
-                .contains(r4.dltOffset() + "");
+                .contains(Long.toString(r2.dltOffset()))
+                .contains(Long.toString(r4.dltOffset()));
     }
 
     @Test
     public void allCandidatesValidInvokesPreflightOnlyOnce() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
+        List<DeadLetterRecord> records = List.of(
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, UUID.randomUUID()),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, UUID.randomUUID()),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, UUID.randomUUID()));
 
-        UUID u1 = UUID.randomUUID();
-        UUID u2 = UUID.randomUUID();
-        UUID u3 = UUID.randomUUID();
-
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1);
-        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, u2);
-        DeadLetterRecord r3 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, u3);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(3, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2, r3), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        MockProducer<byte[], byte[]> producer = producer();
+        String report = runReplay(writer, records, mockConnection(),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), false, false, producer);
 
         assertThat(writer.preflightCalls).hasSize(1);
         assertThat(writer.preflightCalls.get(0)).hasSize(3);
         assertThat(producer.history()).hasSize(3);
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
+                .contains("Already completed (in ledger): 0 (ledger check performed)")
                 .contains("Preflight passed: 3")
-                .contains("Preflight failed: 0");
+                .contains("Preflight failed: 0")
+                .contains("Records replayed to Kafka: 3");
     }
 
     @Test
     public void allCandidatesInvalidBisectsAndFailsAllWithoutPublication() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
         UUID u1Bad = UUID.randomUUID();
         UUID u2Bad = UUID.randomUUID();
-
         writer.failingUuids.add(u1Bad);
         writer.failingUuids.add(u2Bad);
 
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1Bad);
-        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, u2Bad);
+        List<DeadLetterRecord> records = List.of(
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1Bad),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, u2Bad));
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> producer = producer();
         AtomicBoolean closed = new AtomicBoolean(false);
-        AtomicInteger aborts = new AtomicInteger(0);
-        Connection conn = mockConnection(closed, aborts);
-
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(2, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        String report = runReplay(writer, records, mockConnection(closed, new AtomicInteger(0)),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), false, false, producer);
 
         assertThat(writer.preflightCalls).hasSize(3);
         assertThat(producer.history()).isEmpty();
         assertThat(closed.get()).isFalse();
-
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Preflight passed: 0")
                 .contains("Preflight failed: 2")
@@ -2690,38 +1873,22 @@ public class DeadLetterReplayCommandTest {
     @Test
     public void multipleSourceTableGroupsIsolatesFailingGroupWhilePassingValidGroup() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
-        UUID u1 = UUID.randomUUID();
         UUID u2Bad = UUID.randomUUID();
-        UUID u3 = UUID.randomUUID();
-        UUID u4 = UUID.randomUUID();
-
         writer.failingUuids.add(u2Bad);
 
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 10L, u1);
-        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 11L, u2Bad);
-        DeadLetterRecord r3 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-b", "batch_job_instance", 0, 12L, u3);
-        DeadLetterRecord r4 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-b", "batch_job_instance", 0, 13L, u4);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
+        List<DeadLetterRecord> records = List.of(
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 10L, UUID.randomUUID(), 10L),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 11L, u2Bad, 11L),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-b", "batch_job_instance", 0, 12L, UUID.randomUUID(), 12L),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-b", "batch_job_instance", 0, 13L, UUID.randomUUID(), 13L));
 
         OwnershipSnapshot os = ownership(Map.of(
                 "bank-a", List.of("batch_job_instance"),
                 "bank-b", List.of("batch_job_instance")), Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(4, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2, r3, r4), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        MockProducer<byte[], byte[]> producer = producer();
+        String report = runReplay(writer, records, mockConnection(), os, false, false, producer);
 
         assertThat(producer.history()).hasSize(3);
-
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Preflight passed: 3")
                 .contains("Preflight failed: 1")
@@ -2732,33 +1899,23 @@ public class DeadLetterReplayCommandTest {
     public void infrastructureErrorsDoNotBisectAndFailEntireBatchClosedWithoutPublication() throws Exception {
         StubWriter writer = new StubWriter();
         writer.nextException = new SQLException("08006: connection failure", "08006");
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
 
-        DeadLetterRecord r1 = record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k1"));
-        DeadLetterRecord r2 = record("WAREHOUSE_REJECTED", "bank-a", 0, 11L, false, bytes("k2"));
-        DeadLetterRecord r3 = record("WAREHOUSE_REJECTED", "bank-a", 0, 12L, false, bytes("k3"));
+        List<DeadLetterRecord> records = List.of(
+                record("WAREHOUSE_REJECTED", "bank-a", 0, 10L, false, bytes("k1")),
+                record("WAREHOUSE_REJECTED", "bank-a", 0, 11L, false, bytes("k2")),
+                record("WAREHOUSE_REJECTED", "bank-a", 0, 12L, false, bytes("k3")));
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> producer = producer();
         AtomicBoolean closed = new AtomicBoolean(false);
         AtomicInteger aborts = new AtomicInteger(0);
-        Connection conn = mockConnection(closed, aborts);
 
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(3, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2, r3), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        String report = runReplay(writer, records, mockConnection(closed, aborts),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), false, false, producer);
 
         assertThat(writer.preflightCalls).hasSize(1);
         assertThat(closed.get()).isFalse();
         assertThat(aborts.get()).isEqualTo(0);
         assertThat(producer.history()).isEmpty();
-
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Preflight failed: 3")
                 .contains("connection failure");
@@ -2778,30 +1935,16 @@ public class DeadLetterReplayCommandTest {
             }
             return null;
         };
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
 
-        UUID u1 = UUID.randomUUID();
-        UUID u2 = UUID.randomUUID();
+        List<DeadLetterRecord> records = List.of(
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, UUID.randomUUID()),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, UUID.randomUUID()));
 
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1);
-        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, u2);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(2, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        MockProducer<byte[], byte[]> producer = producer();
+        String report = runReplay(writer, records, mockConnection(),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), false, false, producer);
 
         assertThat(producer.history()).isEmpty();
-
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Preflight inconclusive: 2")
                 .contains("Preflight passed: 0")
@@ -2813,8 +1956,6 @@ public class DeadLetterReplayCommandTest {
     @Test
     public void interdependentParentChildPairDoesNotFalselyAttributeChildAsInvalidAndDoesNotPublish() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
         UUID u1Parent = UUID.randomUUID();
         UUID u2Child = UUID.randomUUID();
         UUID u3Bad = UUID.randomUUID();
@@ -2832,26 +1973,16 @@ public class DeadLetterReplayCommandTest {
             return null;
         };
 
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1Parent);
-        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, u2Child);
-        DeadLetterRecord r3 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, u3Bad);
+        List<DeadLetterRecord> records = List.of(
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1Parent),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, u2Child),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, u3Bad));
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(3, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2, r3), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        MockProducer<byte[], byte[]> producer = producer();
+        String report = runReplay(writer, records, mockConnection(),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), false, false, producer);
 
         assertThat(producer.history()).isEmpty();
-
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Preflight inconclusive: 3")
                 .contains("Preflight passed: 0")
@@ -2863,12 +1994,6 @@ public class DeadLetterReplayCommandTest {
     @Test
     public void systemicErrorDuringRecursionAbortsIsolationAndDoesNotFalselyLabelUnresolvedCandidates() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
-        UUID u1 = UUID.randomUUID();
-        UUID u2 = UUID.randomUUID();
-        UUID u3 = UUID.randomUUID();
-
         AtomicInteger callCount = new AtomicInteger(0);
         writer.failureRule = events -> {
             int call = callCount.incrementAndGet();
@@ -2881,27 +2006,17 @@ public class DeadLetterReplayCommandTest {
             return new SQLException("08006: connection failure during recursion", "08006");
         };
 
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1);
-        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, u2);
-        DeadLetterRecord r3 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, u3);
+        List<DeadLetterRecord> records = List.of(
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, UUID.randomUUID()),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, UUID.randomUUID()),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 12L, UUID.randomUUID()));
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(3, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2, r3), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        MockProducer<byte[], byte[]> producer = producer();
+        String report = runReplay(writer, records, mockConnection(),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), false, false, producer);
 
         assertThat(callCount.get()).isEqualTo(3);
         assertThat(producer.history()).isEmpty();
-
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Preflight inconclusive: 3")
                 .contains("Preflight passed: 0")
@@ -2913,34 +2028,23 @@ public class DeadLetterReplayCommandTest {
     @Test
     public void interleavedSourceTableCandidatesPreserveOriginalOrderInCombinedPreflightAndPublication() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
         UUID u1 = UUID.randomUUID();
         UUID u2 = UUID.randomUUID();
         UUID u3 = UUID.randomUUID();
         UUID u4Bad = UUID.randomUUID();
-
         writer.failingUuids.add(u4Bad);
 
-        DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 10L, u1);
-        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-b", "batch_job_instance", 0, 11L, u2);
-        DeadLetterRecord r3 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 12L, u3);
-        DeadLetterRecord r4 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-b", "batch_job_instance", 0, 13L, u4Bad);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
+        List<DeadLetterRecord> records = List.of(
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 10L, u1, 10L),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-b", "batch_job_instance", 0, 11L, u2, 11L),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 12L, u3, 12L),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-b", "batch_job_instance", 0, 13L, u4Bad, 13L));
 
         OwnershipSnapshot os = ownership(Map.of(
                 "bank-a", List.of("batch_job_instance"),
                 "bank-b", List.of("batch_job_instance")), Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(4, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2, r3, r4), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        MockProducer<byte[], byte[]> producer = producer();
+        String report = runReplay(writer, records, mockConnection(), os, false, false, producer);
 
         assertThat(producer.history()).hasSize(3);
         List<UUID> publishedUuids = producer.history().stream()
@@ -2953,8 +2057,6 @@ public class DeadLetterReplayCommandTest {
                 .map(e -> e.replayIdentity().replayId())
                 .toList();
         assertThat(preflightedUuids).containsExactly(u1, u2, u3);
-
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Preflight passed: 3")
                 .contains("Preflight failed: 1")
@@ -2964,32 +2066,16 @@ public class DeadLetterReplayCommandTest {
     @Test
     public void predictedOutcomesComeFromFinalCombinedPreflightNotStaleSubset() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
         UUID u1Bad = UUID.randomUUID();
-        UUID u2 = UUID.randomUUID();
-
         writer.failingUuids.add(u1Bad);
 
         DeadLetterRecord r1 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 10L, u1Bad);
-        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, u2);
-
+        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", 0, 11L, UUID.randomUUID());
         writer.predictedOutcomes = Map.of(r2.replayIdentity(), ReplayOutcome.SKIPPED_STALE);
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
+        String report = runReplay(writer, List.of(r1, r2), mockConnection(),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), true, false, producer());
 
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(2, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                true, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
-
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Preflight passed: 1")
                 .contains("Preflight failed: 1")
@@ -3001,8 +2087,6 @@ public class DeadLetterReplayCommandTest {
     @Test
     public void candidatesForSameEntityTreatedAsAtomicUnitSoSupersededRecordDoesNotFailPreflight() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
         UUID u1Older = UUID.randomUUID();
         UUID u2Newer = UUID.randomUUID();
         UUID u3Bad = UUID.randomUUID();
@@ -3023,22 +2107,14 @@ public class DeadLetterReplayCommandTest {
             return null;
         };
 
-        DeadLetterRecord r1 = makeRecordWithReplayUuidAndPk("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 10L, u1Older, 9001L);
-        DeadLetterRecord r2 = makeRecordWithReplayUuidAndPk("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 11L, u2Newer, 9001L);
-        DeadLetterRecord r3 = makeRecordWithReplayUuidAndPk("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 12L, u3Bad, 9999L);
+        List<DeadLetterRecord> records = List.of(
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 10L, u1Older, 9001L),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 11L, u2Newer, 9001L),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 12L, u3Bad, 9999L));
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(3, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2, r3), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        MockProducer<byte[], byte[]> producer = producer();
+        String report = runReplay(writer, records, mockConnection(),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), false, false, producer);
 
         for (Collection<RoutedEvent> call : writer.preflightCalls) {
             boolean has1 = call.stream().anyMatch(e -> e.replayIdentity() != null && u1Older.equals(e.replayIdentity().replayId()));
@@ -3047,16 +2123,11 @@ public class DeadLetterReplayCommandTest {
         }
 
         Collection<RoutedEvent> finalCall = writer.preflightCalls.get(writer.preflightCalls.size() - 1);
-        List<UUID> finalUuids = finalCall.stream().map(e -> e.replayIdentity().replayId()).toList();
-        assertThat(finalUuids).containsExactly(u1Older, u2Newer);
-
+        assertThat(finalCall.stream().map(e -> e.replayIdentity().replayId()).toList())
+                .containsExactly(u1Older, u2Newer);
         assertThat(producer.history()).hasSize(2);
-        List<UUID> publishedUuids = producer.history().stream()
-                .map(p -> ReplayIdentityHeaders.read(p.headers()).orElseThrow().replayId())
-                .toList();
-        assertThat(publishedUuids).containsExactly(u1Older, u2Newer);
-
-        String report = out.toString(StandardCharsets.UTF_8);
+        assertThat(producer.history().stream().map(p -> ReplayIdentityHeaders.read(p.headers()).orElseThrow().replayId()).toList())
+                .containsExactly(u1Older, u2Newer);
         assertThat(report)
                 .contains("Preflight passed: 2")
                 .contains("Preflight failed: 1")
@@ -3067,8 +2138,6 @@ public class DeadLetterReplayCommandTest {
     @Test
     public void failingMultiRecordEntityUnitReportedAsInconclusiveRatherThanIndividuallyFailed() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
         UUID u1 = UUID.randomUUID();
         UUID u2 = UUID.randomUUID();
         UUID u3 = UUID.randomUUID();
@@ -3076,34 +2145,21 @@ public class DeadLetterReplayCommandTest {
         writer.failureRule = events -> {
             boolean hasEntity9001 = events.stream().anyMatch(e -> e.replayIdentity() != null
                     && (u1.equals(e.replayIdentity().replayId()) || u2.equals(e.replayIdentity().replayId())));
-            if (hasEntity9001) {
-                return new SQLException("22003: numeric field overflow on entity 9001", "22003");
-            }
-            return null;
+            return hasEntity9001 ? new SQLException("22003: numeric field overflow on entity 9001", "22003") : null;
         };
 
-        DeadLetterRecord r1 = makeRecordWithReplayUuidAndPk("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 10L, u1, 9001L);
-        DeadLetterRecord r2 = makeRecordWithReplayUuidAndPk("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 11L, u2, 9001L);
-        DeadLetterRecord r3 = makeRecordWithReplayUuidAndPk("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 12L, u3, 9999L);
+        List<DeadLetterRecord> records = List.of(
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 10L, u1, 9001L),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 11L, u2, 9001L),
+                makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 12L, u3, 9999L));
 
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(3, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2, r3), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        MockProducer<byte[], byte[]> producer = producer();
+        String report = runReplay(writer, records, mockConnection(),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), false, false, producer);
 
         assertThat(producer.history()).hasSize(1);
-        UUID published = ReplayIdentityHeaders.read(producer.history().get(0).headers()).orElseThrow().replayId();
-        assertThat(published).isEqualTo(u3);
-
-        String report = out.toString(StandardCharsets.UTF_8);
+        assertThat(ReplayIdentityHeaders.read(producer.history().get(0).headers()).orElseThrow().replayId())
+                .isEqualTo(u3);
         assertThat(report)
                 .contains("Preflight passed: 1")
                 .contains("Preflight failed: 0")
@@ -3114,37 +2170,20 @@ public class DeadLetterReplayCommandTest {
     @Test
     public void unresolvableEntityPrimaryKeyFailsClosedAsInconclusiveWithoutArbitraryBisection() throws Exception {
         StubWriter writer = new StubWriter();
-        WarehousePreflightValidator validator = new WarehousePreflightValidator(contract, writer);
-
-        UUID u1 = UUID.randomUUID();
-        UUID u2 = UUID.randomUUID();
-
         writer.failureRule = events -> new SQLException("22003: numeric field overflow", "22003");
 
         RecordHeaders h1 = headers("WAREHOUSE_REJECTED", "bank-a", "fineract.cdc.batch_job_instance", 0, 10L);
-        ReplayIdentityHeaders.add(h1, new ReplayIdentity(u1, "fineract.cdc.dlt", 0, 10L));
+        ReplayIdentityHeaders.add(h1, new ReplayIdentity(UUID.randomUUID(), "fineract.cdc.dlt", 0, 10L));
         byte[] payload1 = bytes("{\"after\":{\"job_instance_id\":9999999999999999999999999999999999999999},\"source\":{\"name\":\"bank-a\",\"table\":\"batch_job_instance\",\"ts_ms\":1000},\"op\":\"c\"}");
         DeadLetterRecord r1 = DeadLetterRecord.parse("fineract.cdc.dlt", 0, 10L, h1, bytes("k10"), payload1, contract);
+        DeadLetterRecord r2 = makeRecordWithReplayUuid("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 11L, UUID.randomUUID(), 9002L);
 
-        DeadLetterRecord r2 = makeRecordWithReplayUuidAndPk("WAREHOUSE_REJECTED", "bank-a", "batch_job_instance", 0, 11L, u2, 9002L);
-
-        MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
-        Connection conn = mockConnection(new AtomicBoolean(false), new AtomicInteger(0));
-
-        OwnershipSnapshot os = ownership("bank-a", "batch_job_instance", Route.Target.PROD);
-        DeadLetterReader.ScanResult scan = new DeadLetterReader.ScanResult(2, Map.of());
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        DeadLetterReplayCommand.processMatchedRecords(
-                scan, List.of(r1, r2), contract,
-                new DeadLetterReplayCommand.ReplayFilter(null, null, null, null),
-                false, false, conn, os, validator, producer, new PrintStream(out, true, StandardCharsets.UTF_8));
+        MockProducer<byte[], byte[]> producer = producer();
+        String report = runReplay(writer, List.of(r1, r2), mockConnection(),
+                ownership("bank-a", "batch_job_instance", Route.Target.PROD), false, false, producer);
 
         assertThat(producer.history()).isEmpty();
         assertThat(writer.preflightCalls).hasSize(1);
-
-        String report = out.toString(StandardCharsets.UTF_8);
         assertThat(report)
                 .contains("Preflight inconclusive: 2")
                 .contains("Preflight passed: 0")

@@ -72,24 +72,21 @@ final class ReplayIdentityHeaders {
         if (id != null && coordsPresent == 0) {
             throw new IllegalArgumentException("Incomplete replay identity headers: missing DLT coordinates");
         }
+        if (id == null) {
+            throw new IllegalArgumentException("Incomplete replay identity headers: missing " + ReplayIdentity.ID_HEADER);
+        }
 
         try {
+            UUID replayId;
+            try {
+                replayId = UUID.fromString(text(id));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("Invalid UUID in replay identity header " + ReplayIdentity.ID_HEADER, e);
+            }
             String topicValue = text(topic);
             int partitionValue = Integer.parseInt(text(partition));
             long offsetValue = Long.parseLong(text(offset));
-
-            if (id != null) {
-                UUID replayId;
-                try {
-                    replayId = UUID.fromString(text(id));
-                } catch (IllegalArgumentException e) {
-                    throw new IllegalArgumentException("Invalid UUID in replay identity header " + ReplayIdentity.ID_HEADER, e);
-                }
-                return Optional.of(new ReplayIdentity(replayId, topicValue, partitionValue, offsetValue));
-            } else {
-                UUID lineageId = ReplayIdentity.legacyLineageId(topicValue, partitionValue, offsetValue);
-                return Optional.of(new ReplayIdentity(lineageId, topicValue, partitionValue, offsetValue));
-            }
+            return Optional.of(new ReplayIdentity(replayId, topicValue, partitionValue, offsetValue));
         } catch (NumberFormatException e) {
             throw new IllegalArgumentException("Invalid numeric replay identity header", e);
         }

@@ -205,9 +205,6 @@ public class DeadLetterPublisherTest {
         headers.add("fbi.source.topic", "fineract.cdc.m_loan".getBytes(StandardCharsets.UTF_8));
         headers.add("fbi.source.partition", "1".getBytes(StandardCharsets.UTF_8));
         headers.add("fbi.source.offset", "50".getBytes(StandardCharsets.UTF_8));
-        headers.add(ReplayIdentity.TOPIC_HEADER, "orig.dlt".getBytes(StandardCharsets.UTF_8));
-        headers.add(ReplayIdentity.PARTITION_HEADER, "2".getBytes(StandardCharsets.UTF_8));
-        headers.add(ReplayIdentity.OFFSET_HEADER, "88".getBytes(StandardCharsets.UTF_8));
 
         byte[] payload = "{\"source\":{\"name\":\"bank-a\",\"table\":\"m_loan\"},\"op\":\"c\"}".getBytes(StandardCharsets.UTF_8);
         ConsumerRecord<byte[], byte[]> legacyDltRecord = new ConsumerRecord<>(
@@ -225,8 +222,6 @@ public class DeadLetterPublisherTest {
         assertThat(parsedRecord.hasExplicitReplayId()).isFalse();
         assertThat(parsedRecord.dltId()).isNull();
         assertThat(fallbackIdentity.replayId()).isNotNull();
-        assertThat(fallbackIdentity.replayId())
-                .isNotEqualTo(ReplayIdentity.legacyLineageId("orig.dlt", 2, 88L));
 
         ProducerRecord<byte[], byte[]> replayedRecord = new ProducerRecord<>(
                 parsedRecord.originalTopic(), parsedRecord.originalPartition(), parsedRecord.key(), parsedRecord.value());
@@ -246,9 +241,9 @@ public class DeadLetterPublisherTest {
 
         ProducerRecord<byte[], byte[]> secondDlt = producer.history().get(0);
         assertThat(header(secondDlt, ReplayIdentity.ID_HEADER)).isEqualTo(fallbackIdentity.replayId().toString());
-        assertThat(header(secondDlt, ReplayIdentity.TOPIC_HEADER)).isEqualTo("orig.dlt");
-        assertThat(header(secondDlt, ReplayIdentity.PARTITION_HEADER)).isEqualTo("2");
-        assertThat(header(secondDlt, ReplayIdentity.OFFSET_HEADER)).isEqualTo("88");
+        assertThat(header(secondDlt, ReplayIdentity.TOPIC_HEADER)).isEqualTo("fineract.cdc.dlt");
+        assertThat(header(secondDlt, ReplayIdentity.PARTITION_HEADER)).isEqualTo("0");
+        assertThat(header(secondDlt, ReplayIdentity.OFFSET_HEADER)).isEqualTo("10");
 
         String newDltId = header(secondDlt, ReplayIdentity.DLT_ID_HEADER);
         assertThat(newDltId).isNotNull();

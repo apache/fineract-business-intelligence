@@ -44,32 +44,6 @@ public record ReplayIdentity(UUID replayId, String dltTopic, int dltPartition, l
         }
     }
 
-    public ReplayIdentity(String dltTopic, int dltPartition, long dltOffset) {
-        this(legacyLineageId(dltTopic, dltPartition, dltOffset), dltTopic, dltPartition, dltOffset);
-    }
-
-    public ReplayIdentity(
-            String dltTopic,
-            int dltPartition,
-            long dltOffset,
-            long dltTimestamp,
-            String originalTopic,
-            int originalPartition,
-            long originalOffset) {
-        this(
-                legacyFallbackId(
-                        dltTopic,
-                        dltPartition,
-                        dltOffset,
-                        dltTimestamp,
-                        originalTopic,
-                        originalPartition,
-                        originalOffset),
-                dltTopic,
-                dltPartition,
-                dltOffset);
-    }
-
     public ReplayIdentity(
             String dltTopic,
             int dltPartition,
@@ -96,13 +70,7 @@ public record ReplayIdentity(UUID replayId, String dltTopic, int dltPartition, l
                 dltOffset);
     }
 
-    public static UUID legacyLineageId(String topic, int partition, long offset) {
-        Objects.requireNonNull(topic, "topic");
-        String key = "fbi:replay:" + topic + ":" + partition + ":" + offset;
-        return UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8));
-    }
-
-    public static UUID legacyFallbackId(
+    private static UUID legacyFallbackId(
             String dltTopic,
             int dltPartition,
             long dltOffset,

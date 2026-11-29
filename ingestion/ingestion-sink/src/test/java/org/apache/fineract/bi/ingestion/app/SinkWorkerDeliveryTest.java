@@ -181,9 +181,6 @@ public class SinkWorkerDeliveryTest {
                 (proxy, method, args) -> {
                     if ("prepareStatement".equals(method.getName())) {
                         UUID[] currentReplayId = new UUID[1];
-                        String[] currentTopic = new String[1];
-                        int[] currentPartition = new int[1];
-                        long[] currentOffset = new long[1];
                         return (PreparedStatement) Proxy.newProxyInstance(
                                 PreparedStatement.class.getClassLoader(),
                                 new Class<?>[] { PreparedStatement.class },
@@ -194,23 +191,9 @@ public class SinkWorkerDeliveryTest {
                                         }
                                         return null;
                                     }
-                                    if ("setString".equals(pMethod.getName())) {
-                                        currentTopic[0] = (String) pArgs[1];
-                                        return null;
-                                    }
-                                    if ("setInt".equals(pMethod.getName())) {
-                                        currentPartition[0] = (Integer) pArgs[1];
-                                        return null;
-                                    }
-                                    if ("setLong".equals(pMethod.getName())) {
-                                        currentOffset[0] = (Long) pArgs[1];
-                                        return null;
-                                    }
                                     if ("executeQuery".equals(pMethod.getName())) {
-                                        boolean exists = (currentReplayId[0] != null && ledger.stream()
-                                                .anyMatch(id -> currentReplayId[0].equals(id.replayId())))
-                                                || (currentTopic[0] != null && ledger.contains(new ReplayIdentity(
-                                                currentTopic[0], currentPartition[0], currentOffset[0])));
+                                        boolean exists = currentReplayId[0] != null && ledger.stream()
+                                                .anyMatch(id -> currentReplayId[0].equals(id.replayId()));
                                         boolean[] returned = {false};
                                         return (ResultSet) Proxy.newProxyInstance(
                                                 ResultSet.class.getClassLoader(),
@@ -588,7 +571,7 @@ public class SinkWorkerDeliveryTest {
         View view = new View(snapshot("STEADY", "KAFKA"));
         SinkWorker w = worker(view, fakeConnections(ledger), Map.of());
 
-        ReplayIdentity replayId = new ReplayIdentity("fineract.dlt.batch_job_instance", 0, 100L);
+        ReplayIdentity replayId = new ReplayIdentity(UUID.randomUUID(), "fineract.dlt.batch_job_instance", 0, 100L);
         ConsumerRecord<byte[], byte[]> r1 = record(P0, 0, "bank-a", 1);
         ReplayIdentityHeaders.add(r1.headers(), replayId);
 
@@ -672,9 +655,9 @@ public class SinkWorkerDeliveryTest {
         View view = new View(snapshot("STEADY", "KAFKA"));
         SinkWorker w = worker(view, Map.of());
 
-        ReplayIdentity replay1 = new ReplayIdentity("fineract.dlt.batch_job_instance", 0, 101L);
-        ReplayIdentity replay2 = new ReplayIdentity("fineract.dlt.batch_job_instance", 0, 102L);
-        ReplayIdentity replay3 = new ReplayIdentity("fineract.dlt.batch_job_instance", 0, 103L);
+        ReplayIdentity replay1 = new ReplayIdentity(UUID.randomUUID(), "fineract.dlt.batch_job_instance", 0, 101L);
+        ReplayIdentity replay2 = new ReplayIdentity(UUID.randomUUID(), "fineract.dlt.batch_job_instance", 0, 102L);
+        ReplayIdentity replay3 = new ReplayIdentity(UUID.randomUUID(), "fineract.dlt.batch_job_instance", 0, 103L);
 
         ConsumerRecord<byte[], byte[]> r1 = record(P0, 0, "bank-a", 1);
         ReplayIdentityHeaders.add(r1.headers(), replay1);
@@ -733,7 +716,7 @@ public class SinkWorkerDeliveryTest {
     @Test
     public void alreadyCompletedReplayFastPathIncrementsAlreadyCompletedReplayMetric() {
         Set<ReplayIdentity> ledger = new HashSet<>();
-        ReplayIdentity completedReplay = new ReplayIdentity("fineract.dlt.batch_job_instance", 0, 100L);
+        ReplayIdentity completedReplay = new ReplayIdentity(UUID.randomUUID(), "fineract.dlt.batch_job_instance", 0, 100L);
         ledger.add(completedReplay);
 
         View view = new View(snapshot("STEADY", "KAFKA"));
@@ -764,7 +747,7 @@ public class SinkWorkerDeliveryTest {
         View view = new View(snapshot("STEADY", "KAFKA"));
         SinkWorker w = worker(view, Map.of());
 
-        ReplayIdentity replay = new ReplayIdentity("fineract.dlt.batch_job_instance", 0, 101L);
+        ReplayIdentity replay = new ReplayIdentity(UUID.randomUUID(), "fineract.dlt.batch_job_instance", 0, 101L);
         ConsumerRecord<byte[], byte[]> r = record(P0, 0, "bank-a", 1);
         ReplayIdentityHeaders.add(r.headers(), replay);
 
@@ -791,7 +774,7 @@ public class SinkWorkerDeliveryTest {
         View view = new View(snapshot("STEADY", "KAFKA"));
         SinkWorker w = worker(view, Map.of());
 
-        ReplayIdentity replay = new ReplayIdentity("fineract.dlt.batch_job_instance", 0, 101L);
+        ReplayIdentity replay = new ReplayIdentity(UUID.randomUUID(), "fineract.dlt.batch_job_instance", 0, 101L);
         ConsumerRecord<byte[], byte[]> r = record(P0, 0, "bank-a", 1);
         ReplayIdentityHeaders.add(r.headers(), replay);
 
