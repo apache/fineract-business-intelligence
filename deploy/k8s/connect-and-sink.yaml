@@ -83,10 +83,25 @@ spec:
       labels: {app: fbi-warehouse-sink}
     spec:
       terminationGracePeriodSeconds: 60
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels: {app: fbi-warehouse-sink}
+                topologyKey: kubernetes.io/hostname
       containers:
         - name: sink
           image: registry.example.internal/fbi/ingestion:1.0.0
           args: ["run"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
           ports: [{containerPort: 9404, name: metrics}]
           env:
             - {name: SINK_BOOTSTRAP_SERVERS, value: "fbi-region-west-kafka-bootstrap:9093"}
@@ -114,6 +129,9 @@ spec:
           resources:
             requests: {cpu: "2", memory: 2Gi}
             limits: {cpu: "4", memory: 3Gi}
+      volumes:
+        # Kafka's compression libraries unpack native code under java.io.tmpdir.
+        - {name: tmp, emptyDir: {}}
 ---
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject

@@ -30,6 +30,40 @@ permissions:
 
 jobs:
 
+  kubernetes-manifests:
+    name: Validate Kubernetes manifests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install kubeconform and KubeLinter
+        run: |
+          mkdir "$RUNNER_TEMP/k8s-bin"
+          cd "$RUNNER_TEMP/k8s-bin"
+          curl -fsSLO --retry 3 https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+          curl -fsSL --retry 3 https://github.com/stackrox/kube-linter/releases/download/v0.8.3/kube-linter-linux -o kube-linter
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  kubeconform-linux-amd64.tar.gz" | sha256sum -c -
+          echo "618d299a3e2839c8ca9d86fce0db617be0fba41f0fecbbbfb7fbf1c04299fae1  kube-linter" | sha256sum -c -
+          tar -xzf kubeconform-linux-amd64.tar.gz kubeconform
+          chmod +x kube-linter
+          echo "$RUNNER_TEMP/k8s-bin" >> "$GITHUB_PATH"
+
+      - name: Check schemas and lint manifests
+        run: bash scripts/check_k8s_manifests.sh
+
+      - name: Verify custom resource kinds are case-sensitive
+        run: |
+          fixture="$RUNNER_TEMP/wrong-kind.yaml"
+          sed 's/^kind: KafkaConnect$/kind: KafkaConnecT/' deploy/k8s/connect-and-sink.yaml > "$fixture"
+          if result=$(bash scripts/check_k8s_manifests.sh "$fixture" 2>&1); then
+            echo "Expected KafkaConnecT to fail validation" >&2
+            exit 1
+          fi
+          echo "$result"
+          grep -Fq "at '/kind': value must be 'KafkaConnect'" <<< "$result"
+
   compilation-checks:
     name: Compile & Lint
     runs-on: ubuntu-24.04
@@ -73,6 +107,7 @@ jobs:
             docker/superset/refresh_superset_assets.sh \
             scripts/bootstrap_fineract_source.sh \
             scripts/bootstrap_source.sh \
+            scripts/check_k8s_manifests.sh \
             scripts/common.sh \
             scripts/run_extractor_backfill.sh \
             scripts/run_extractor_incremental.sh \

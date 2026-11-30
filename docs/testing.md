@@ -37,6 +37,7 @@ All commands target the repository root unless stated otherwise. Run them in a s
 | Java tests (including Kafka + PostgreSQL container tests) and ASF license gate | `mvn -f ingestion/pom.xml verify` | Docker for the container tests (skipped without it) |
 | Airflow DAG integrity | see section 9 | No (runs in the Airflow image) |
 | Python linter | `ruff check .` | No |
+| Kubernetes manifest validation and lint | `bash scripts/check_k8s_manifests.sh` | No |
 | SQL linter | `sqlfluff lint dbt/models dbt/tests --exclude-rules structure.column_order,structure.join_condition_order,references.qualification` | No |
 | Shell linter | see full command below | No |
 | Dependency license audit | `python scripts/check_licenses.py` | No |
@@ -144,6 +145,16 @@ pytest tests/integration -v
 
 ## 5. Code Quality — Linters
 
+### Kubernetes manifests
+
+Install [kubeconform v0.8.0](https://github.com/yannh/kubeconform/releases/tag/v0.8.0) and [KubeLinter v0.8.3](https://github.com/stackrox/kube-linter/releases/tag/v0.8.3) on your PATH, then run:
+
+```bash
+bash scripts/check_k8s_manifests.sh
+```
+
+The script validates every manifest in `deploy/k8s/` against pinned Kubernetes 1.34, Strimzi 0.49.1 and KEDA 2.21.0 schemas, then runs the default KubeLinter checks. When adding a custom resource type, register its exact `apiVersion` and case-sensitive `kind` in the script. A missing schema fails the check. No cluster is required.
+
 ### Python (Ruff)
 
 ```bash
@@ -184,6 +195,7 @@ shellcheck --severity=warning \
   docker/superset/refresh_superset_assets.sh \
   scripts/bootstrap_fineract_source.sh \
   scripts/bootstrap_source.sh \
+  scripts/check_k8s_manifests.sh \
   scripts/common.sh \
   scripts/run_extractor_backfill.sh \
   scripts/run_extractor_incremental.sh \
@@ -261,12 +273,18 @@ shellcheck --severity=warning \
   docker/superset/refresh_superset_assets.sh \
   scripts/bootstrap_fineract_source.sh \
   scripts/bootstrap_source.sh \
+  scripts/check_k8s_manifests.sh \
   scripts/common.sh \
   scripts/run_extractor_backfill.sh \
   scripts/run_extractor_incremental.sh \
   scripts/run_pipeline.sh \
   scripts/stop_fineract_backend.sh \
-  scripts/verify_extraction.sh
+  scripts/verify_extraction.sh \
+  scripts/bootstrap_cdc_sources.sh \
+  loadtest/run_stages.sh \
+  loadtest/verify_incremental_equivalence.sh
+
+bash scripts/check_k8s_manifests.sh
 
 python scripts/check_licenses.py
 ```
