@@ -15,13 +15,30 @@
 
 from __future__ import annotations
 
+import json
 import os
+import threading
 import uuid
 from datetime import date
+from email.message import Message
+from io import BytesIO
+from unittest.mock import MagicMock
+from urllib.error import HTTPError
 
 import pg8000.dbapi
 import pytest
 
+from controlplane import alerts
+from controlplane.alerts import (
+    AlertConfig,
+    detect_dead_letter_spikes,
+    detect_failed_connectors,
+    detect_freshness_breaches,
+    detect_stuck_tombstones,
+    evaluate_alerts,
+    flush_outbox,
+    purge_alert_history,
+)
 from controlplane.db import PgConfig, connect
 from controlplane.ownership import Action, Engine, TransitionError, TransitionRequest
 from controlplane.ownership_repo import OwnershipRepository
@@ -805,3 +822,782 @@ def test_retire_dry_run_changes_nothing_and_forget_waits_for_the_replication_slo
     with pytest.raises(Exception, match="Unknown source"):
         SourceRegistry(conn).get(source)
     conn.rollback()
+
+
+@pytest.fixture
+def alert_sandbox(conn):
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT alert_key, alert_type, status, severity, first_fired_at, last_fired_at, resolved_at, details, "
+        "created_at, updated_at FROM meta.alert_state"
+    )
+    saved_state = [tuple(r) for r in cur.fetchall()]
+    cur.execute(
+        "SELECT event_id, alert_key, alert_type, event_type, severity, payload, status, attempts, claimed_at, "
+        "next_attempt_at, last_attempt_at, last_error, created_at, sent_at FROM meta.alert_outbox"
+    )
+    saved_outbox = [tuple(r) for r in cur.fetchall()]
+    cur.execute("DELETE FROM meta.alert_outbox")
+    cur.execute("DELETE FROM meta.alert_state")
+    conn.commit()
+    try:
+        yield conn
+    finally:
+        cur = conn.cursor()
+        conn.rollback()
+        cur.execute("DELETE FROM meta.alert_outbox")
+        cur.execute("DELETE FROM meta.alert_state")
+        for row in saved_state:
+            cur.execute(
+                "INSERT INTO meta.alert_state (alert_key, alert_type, status, severity, first_fired_at, "
+                "last_fired_at, resolved_at, details, created_at, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)",
+                (*row[:7], row[7] if isinstance(row[7], str) else json.dumps(row[7]), *row[8:]),
+            )
+        for row in saved_outbox:
+            cur.execute(
+                "INSERT INTO meta.alert_outbox (event_id, alert_key, alert_type, event_type, severity, payload, "
+                "status, attempts, claimed_at, next_attempt_at, last_attempt_at, last_error, created_at, sent_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (*row[:5], row[5] if isinstance(row[5], str) else json.dumps(row[5]), *row[6:]),
+            )
+        conn.commit()
+
+
+def test_alert_tables_and_purge_enforce_role_permissions_and_constraints(conn, alert_sandbox):
+    for cfg in (_engine_cfg(), _reader_cfg()):
+        other = connect(cfg)
+        try:
+            cur = other.cursor()
+            for statement in (
+                "SELECT * FROM meta.alert_state",
+                "SELECT * FROM meta.alert_outbox",
+                "INSERT INTO meta.alert_outbox (event_id, alert_key, alert_type, event_type, severity, payload) "
+                "VALUES ('00000000-0000-0000-0000-000000000001', 'k', 'FRESHNESS', 'ALERT_FIRING', 'CRITICAL', '{}')",
+                "DELETE FROM meta.alert_state",
+                "SELECT meta.purge_alert_history(0)",
+            ):
+                with pytest.raises(pg8000.dbapi.DatabaseError) as err:
+                    cur.execute(statement)
+                other.rollback()
+                assert sqlstate(err.value) == "42501", (cfg.user, statement)
+        finally:
+            other.close()
+
+    cur = conn.cursor()
+    for bad_sql in (
+        "INSERT INTO meta.alert_outbox (event_id, alert_key, alert_type, event_type, severity, payload, status) "
+        f"VALUES ('{uuid.uuid4()}', 'k', 'FRESHNESS', 'ALERT_FIRING', 'CRITICAL', '{{}}', 'INVALID_STATUS')",
+        "INSERT INTO meta.alert_outbox (event_id, alert_key, alert_type, event_type, severity, payload) "
+        f"VALUES ('{uuid.uuid4()}', 'k', 'BAD_TYPE', 'ALERT_FIRING', 'CRITICAL', '{{}}')",
+        "INSERT INTO meta.alert_outbox (event_id, alert_key, alert_type, event_type, severity, payload) "
+        f"VALUES ('{uuid.uuid4()}', 'k', 'FRESHNESS', 'ALERT_FIRING', 'LOW', '{{}}')",
+    ):
+        with pytest.raises(pg8000.dbapi.DatabaseError) as err:
+            cur.execute(bad_sql)
+        conn.rollback()
+        assert sqlstate(err.value) == "23514", bad_sql
+
+    eid = str(uuid.uuid4())
+    cur.execute(
+        "INSERT INTO meta.alert_outbox (event_id, alert_key, alert_type, event_type, severity, payload) "
+        "VALUES (%s, 'k', 'FRESHNESS', 'ALERT_FIRING', 'CRITICAL', %s)",
+        (eid, json.dumps({"event_id": eid})),
+    )
+    conn.commit()
+    cur.execute("SELECT meta.purge_alert_history(90)")
+    res_raw = cur.fetchone()[0]
+    res = res_raw if isinstance(res_raw, dict) else json.loads(res_raw)
+    assert res == {"purged_outbox_rows": 0, "purged_state_rows": 0}
+    conn.commit()
+
+
+def test_alert_detectors_evaluate_and_grouping_against_real_schema(conn, admin, source, alert_sandbox):
+    assign(conn, source, "m_loan")
+    assign(conn, source, "m_client")
+    assign(conn, source, "batch_job_instance")
+
+    cur = conn.cursor()
+    dl_table = f"it_dl_{uuid.uuid4().hex[:8]}"
+    retired_sid = f"it-ret-{uuid.uuid4().hex[:8]}"
+    cur.execute(
+        "INSERT INTO meta.ingestion_audit (table_name, writer_id, minute_bucket, events_dead_lettered) "
+        "VALUES (%s, 'it-writer', NOW(), 42)",
+        (dl_table,),
+    )
+    conn.commit()
+
+    acur = admin.cursor()
+    acur.execute(
+        "INSERT INTO meta.connector_state "
+        "(source_id, connector_name, connect_cluster, desired_state, observed_state, task_states) "
+        "VALUES (%s, %s, 'default', 'RUNNING', 'RUNNING', '[\"FAILED\"]'::jsonb)",
+        (source, f"fbi-cdc-{source}"),
+    )
+    acur.execute(
+        "INSERT INTO meta.source_registry "
+        "(source_id, tenant_id, lifecycle_state, labels, updated_at) "
+        "VALUES (%s, %s, 'RETIRED', '{\"forget_after_cleanup\": true}'::jsonb, NOW() - INTERVAL '48 hours')",
+        (retired_sid, f"tenant-{retired_sid}"),
+    )
+    admin.commit()
+
+    try:
+        fresh = {a.alert_key for a in detect_freshness_breaches(conn, slo_seconds=900)}
+        assert {
+            f"freshness:{source}:m_loan",
+            f"freshness:{source}:m_client",
+            f"freshness:{source}:batch_job_instance",
+        }.issubset(fresh)
+
+        dl_keys = {a.alert_key for a in detect_dead_letter_spikes(conn, threshold=10, window_minutes=15)}
+        assert f"dead_letter:{dl_table}" in dl_keys
+
+        conn_keys = {a.alert_key for a in detect_failed_connectors(conn)}
+        assert f"connector:{source}" in conn_keys
+
+        tomb_keys = {a.alert_key for a in detect_stuck_tombstones(conn, max_hours=24)}
+        assert f"tombstone:{retired_sid}" in tomb_keys
+        conn.commit()
+
+        cfg = AlertConfig(group_threshold=2, group_sample_size=2)
+        summary = evaluate_alerts(conn, cfg)
+        assert summary["new_firing"] >= 6
+
+        cur.execute(
+            "SELECT alert_key, status FROM meta.alert_state WHERE alert_key LIKE %s",
+            (f"freshness:{source}:%",),
+        )
+        state_rows = dict(cur.fetchall())
+        assert len(state_rows) == 3
+        assert all(st == "FIRING" for st in state_rows.values())
+
+        cur.execute(
+            "SELECT alert_key, event_type, payload FROM meta.alert_outbox WHERE alert_key = 'group:FRESHNESS'"
+        )
+        grp_rows = cur.fetchall()
+        assert len(grp_rows) == 1
+        assert grp_rows[0][1] == "ALERT_FIRING"
+        grp_payload = grp_rows[0][2] if isinstance(grp_rows[0][2], dict) else json.loads(grp_rows[0][2])
+        assert grp_payload["grouped"] is True
+        assert grp_payload["details"]["total_count"] >= 3
+        assert len(grp_payload["details"]["sample"]) == 2
+        conn.commit()
+
+        again = evaluate_alerts(conn, cfg)
+        assert again["new_firing"] == 0
+        assert again["outbox_events"] == 0
+
+        acur.execute("DELETE FROM meta.connector_state WHERE source_id = %s", (source,))
+        acur.execute("DELETE FROM meta.source_registry WHERE source_id = %s", (retired_sid,))
+        admin.commit()
+        cur.execute("DELETE FROM meta.ingestion_audit WHERE table_name = %s", (dl_table,))
+        for t in ("m_loan", "m_client", "batch_job_instance"):
+            cur.execute(
+                "INSERT INTO meta.ingestion_progress "
+                "(source_id, table_name, target, writer_id, engine, last_applied_at) "
+                "VALUES (%s, %s, 'prod', 'it-writer', 'KAFKA', NOW())",
+                (source, t),
+            )
+        conn.commit()
+
+        rec_summary = evaluate_alerts(conn, cfg)
+        assert rec_summary["resolved"] >= 6
+        cur.execute(
+            "SELECT COUNT(*) FROM meta.alert_outbox "
+            "WHERE alert_key = 'group:FRESHNESS' AND event_type = 'ALERT_RESOLVED'"
+        )
+        assert cur.fetchone()[0] == 1
+        conn.commit()
+    finally:
+        cur.execute("DELETE FROM meta.ingestion_progress WHERE source_id = %s", (source,))
+        cur.execute("DELETE FROM meta.ingestion_audit WHERE table_name = %s", (dl_table,))
+        conn.commit()
+        acur.execute("DELETE FROM meta.connector_state WHERE source_id = %s", (source,))
+        acur.execute("DELETE FROM meta.source_registry WHERE source_id = %s", (retired_sid,))
+        admin.commit()
+
+
+def test_alert_outbox_concurrent_workers_and_no_locks_during_http(conn, alert_sandbox, monkeypatch):
+    cur = conn.cursor()
+    e1, e2 = str(uuid.uuid4()), str(uuid.uuid4())
+    for idx, eid in enumerate((e1, e2), start=1):
+        cur.execute(
+            "INSERT INTO meta.alert_outbox (event_id, alert_key, alert_type, event_type, severity, payload) "
+            "VALUES (%s, %s, 'FRESHNESS', 'ALERT_FIRING', 'CRITICAL', %s)",
+            (eid, f"freshness:it:{idx}", json.dumps({"event_id": eid, "seq": idx})),
+        )
+    conn.commit()
+
+    w1_conn, w2_conn = connect(_cfg()), connect(_cfg())
+    try:
+        w1_cur = w1_conn.cursor()
+        w1_cur.execute("SELECT pg_backend_pid()")
+        w1_pid = int(w1_cur.fetchone()[0])
+        w1_conn.commit()
+
+        in_http = threading.Event()
+        release_w1 = threading.Event()
+        w1_tid: list[int] = []
+        delivered: list[str] = []
+        lock = threading.Lock()
+
+        def fake_open(req, timeout=10.0):
+            body = json.loads(req.data.decode("utf-8"))
+            with lock:
+                delivered.append(body["event_id"])
+            if threading.get_ident() == w1_tid[0]:
+                in_http.set()
+                release_w1.wait(timeout=15)
+            resp = MagicMock()
+            resp.status = 200
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+
+        monkeypatch.setattr(alerts._WEBHOOK_OPENER, "open", fake_open)
+        cfg = AlertConfig(
+            webhook_url="https://hooks.example.com/alerts",
+            webhook_timeout_seconds=1.0,
+            claim_lease_seconds=60,
+        )
+        res1: dict = {}
+
+        def run_w1():
+            w1_tid.append(threading.get_ident())
+            res1.update(flush_outbox(w1_conn, cfg, limit=1))
+
+        t1 = threading.Thread(target=run_w1)
+        t1.start()
+        assert in_http.wait(timeout=10)
+
+        cur.execute(
+            "SELECT state, xact_start IS NOT NULL FROM pg_stat_activity WHERE pid = %s",
+            (w1_pid,),
+        )
+        state, in_tx = cur.fetchone()
+        assert state == "idle"
+        assert in_tx is False
+        cur.execute(
+            "SELECT COUNT(*) FROM pg_locks WHERE pid = %s AND locktype IN ('relation', 'tuple', 'transactionid')",
+            (w1_pid,),
+        )
+        assert cur.fetchone()[0] == 0
+        conn.commit()
+
+        res2 = flush_outbox(w2_conn, cfg, limit=1)
+        assert res2["dispatched"] == 1
+
+        release_w1.set()
+        t1.join(timeout=10)
+        assert res1["dispatched"] == 1
+        assert set(delivered) == {e1, e2}
+        assert len(delivered) == 2
+
+        cur.execute("SELECT event_id::text, status, attempts FROM meta.alert_outbox ORDER BY alert_key")
+        assert [(r[0], r[1], r[2]) for r in cur.fetchall()] == [(e1, "SENT", 1), (e2, "SENT", 1)]
+        conn.commit()
+    finally:
+        w1_conn.close()
+        w2_conn.close()
+
+
+def test_alert_outbox_expired_lease_recovery_and_stale_worker_fence(conn, alert_sandbox, monkeypatch):
+    cur = conn.cursor()
+    e_recover, e_cap, e_race = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    cur.execute(
+        "INSERT INTO meta.alert_outbox "
+        "(event_id, alert_key, alert_type, event_type, severity, payload, status, attempts, claimed_at) "
+        "VALUES (%s, 'k1', 'FRESHNESS', 'ALERT_FIRING', 'CRITICAL', %s, 'CLAIMED', 1, NOW() - INTERVAL '20 minutes')",
+        (e_recover, json.dumps({"event_id": e_recover})),
+    )
+    cur.execute(
+        "INSERT INTO meta.alert_outbox "
+        "(event_id, alert_key, alert_type, event_type, severity, payload, status, attempts, claimed_at) "
+        "VALUES (%s, 'k2', 'FRESHNESS', 'ALERT_FIRING', 'WARNING', %s, 'CLAIMED', 9, NOW() - INTERVAL '20 minutes')",
+        (e_cap, json.dumps({"event_id": e_cap})),
+    )
+    conn.commit()
+
+    def ok_open(req, timeout=10.0):
+        resp = MagicMock()
+        resp.status = 200
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    monkeypatch.setattr(alerts._WEBHOOK_OPENER, "open", ok_open)
+    cfg = AlertConfig(
+        webhook_url="https://hooks.example.com/alerts",
+        webhook_timeout_seconds=1.0,
+        claim_lease_seconds=300,
+        max_attempts=10,
+    )
+    res = flush_outbox(conn, cfg, limit=10)
+    assert res == {"dispatched": 1, "failed": 0, "abandoned": 1, "reclaimed": 2, "status": "processed"}
+
+    cur.execute("SELECT event_id::text, status, attempts, last_error FROM meta.alert_outbox ORDER BY alert_key")
+    rows = [(r[0], r[1], r[2], r[3]) for r in cur.fetchall()]
+    assert rows == [
+        (e_recover, "SENT", 3, None),
+        (e_cap, "ABANDONED", 10, "ClaimLeaseExpired"),
+    ]
+    cur.execute("DELETE FROM meta.alert_outbox")
+    cur.execute(
+        "INSERT INTO meta.alert_outbox (event_id, alert_key, alert_type, event_type, severity, payload) "
+        "VALUES (%s, 'k-race', 'FRESHNESS', 'ALERT_FIRING', 'CRITICAL', %s)",
+        (e_race, json.dumps({"event_id": e_race})),
+    )
+    conn.commit()
+
+    w_a, w_b = connect(_cfg()), connect(_cfg())
+    try:
+        a_in_http = threading.Event()
+        release_a = threading.Event()
+        a_tid: list[int] = []
+
+        def racing_open(req, timeout=10.0):
+            if threading.get_ident() == a_tid[0]:
+                a_in_http.set()
+                release_a.wait(timeout=15)
+                resp = MagicMock()
+                resp.status = 200
+                resp.__enter__.return_value = resp
+                resp.__exit__.return_value = False
+                return resp
+            raise HTTPError(req.full_url, 503, "Unavailable", Message(), BytesIO())
+
+        monkeypatch.setattr(alerts._WEBHOOK_OPENER, "open", racing_open)
+        res_a: dict = {}
+
+        def run_a():
+            a_tid.append(threading.get_ident())
+            res_a.update(flush_outbox(w_a, cfg, limit=1))
+
+        ta = threading.Thread(target=run_a)
+        ta.start()
+        assert a_in_http.wait(timeout=10)
+
+        cur.execute(
+            "UPDATE meta.alert_outbox SET claimed_at = NOW() - INTERVAL '20 minutes' WHERE event_id = %s",
+            (e_race,),
+        )
+        conn.commit()
+
+        res_b = flush_outbox(w_b, cfg, limit=1)
+        assert res_b == {"dispatched": 0, "failed": 1, "abandoned": 0, "reclaimed": 1, "status": "processed"}
+
+        release_a.set()
+        ta.join(timeout=10)
+        assert res_a["dispatched"] == 0
+
+        cur.execute("SELECT status, attempts, last_error FROM meta.alert_outbox WHERE event_id = %s", (e_race,))
+        assert tuple(cur.fetchone()) == ("PENDING", 2, "HTTPError: 503")
+        conn.commit()
+    finally:
+        w_a.close()
+        w_b.close()
+
+def test_alert_outbox_permanent_4xx_retry_priority_and_retention_purge(conn, alert_sandbox, monkeypatch):
+    cur = conn.cursor()
+    warn_old = str(uuid.uuid4())
+    crit_fresh = str(uuid.uuid4())
+    perm_410 = str(uuid.uuid4())
+    transient_max = str(uuid.uuid4())
+
+    cur.execute(
+        "INSERT INTO meta.alert_outbox "
+        "(event_id, alert_key, alert_type, event_type, severity, payload, attempts, created_at) VALUES "
+        "(%s, 'tombstone:old', 'TOMBSTONE_STUCK', 'ALERT_FIRING', 'WARNING', %s, 3, NOW() - INTERVAL '2 hours'), "
+        "(%s, 'freshness:crit', 'FRESHNESS', 'ALERT_FIRING', 'CRITICAL', %s, 0, NOW()), "
+        "(%s, 'dead_letter:perm', 'DEAD_LETTER', 'ALERT_FIRING', 'WARNING', %s, 0, NOW() + INTERVAL '1 second')",
+        (
+            warn_old,
+            json.dumps({"event_id": warn_old}),
+            crit_fresh,
+            json.dumps({"event_id": crit_fresh}),
+            perm_410,
+            json.dumps({"event_id": perm_410}),
+        ),
+    )
+    conn.commit()
+
+    seen_keys: list[str] = []
+
+    def selective_open(req, timeout=10.0):
+        body = json.loads(req.data.decode("utf-8"))
+        seen_keys.append(body["event_id"])
+        if body["event_id"] == perm_410:
+            raise HTTPError(req.full_url, 410, "Gone", Message(), BytesIO())
+        if body["event_id"] == transient_max:
+            raise HTTPError(req.full_url, 503, "Unavailable", Message(), BytesIO())
+        resp = MagicMock()
+        resp.status = 200
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    monkeypatch.setattr(alerts._WEBHOOK_OPENER, "open", selective_open)
+    cfg = AlertConfig(webhook_url="https://hooks.example.com/alerts", max_attempts=2)
+
+    res1 = flush_outbox(conn, cfg, limit=1)
+    assert res1["dispatched"] == 1
+    assert seen_keys == [crit_fresh]
+
+    res2 = flush_outbox(conn, cfg, limit=10)
+    assert res2 == {"dispatched": 1, "failed": 1, "abandoned": 1, "reclaimed": 0, "status": "processed"}
+    cur.execute("SELECT status, attempts, last_error FROM meta.alert_outbox WHERE event_id = %s", (perm_410,))
+    assert tuple(cur.fetchone()) == ("ABANDONED", 1, "HTTPError: 410")
+
+    # Transient 503 hits max_attempts=2 on second attempt -> ABANDONED
+    cur.execute("DELETE FROM meta.alert_outbox")
+    cur.execute(
+        "INSERT INTO meta.alert_outbox (event_id, alert_key, alert_type, event_type, severity, payload) "
+        "VALUES (%s, 'connector:flaky', 'CONNECTOR_FAILED', 'ALERT_FIRING', 'CRITICAL', %s)",
+        (transient_max, json.dumps({"event_id": transient_max})),
+    )
+    conn.commit()
+    assert flush_outbox(conn, cfg)["abandoned"] == 0
+    cur.execute("UPDATE meta.alert_outbox SET next_attempt_at = NOW() WHERE event_id = %s", (transient_max,))
+    conn.commit()
+    assert flush_outbox(conn, cfg)["abandoned"] == 1
+    assert flush_outbox(conn, cfg)["status"] == "idle"
+
+    cur.execute("DELETE FROM meta.alert_outbox")
+    cur.execute("DELETE FROM meta.alert_state")
+    cur.execute(
+        "INSERT INTO meta.alert_state "
+        "(alert_key, alert_type, status, severity, first_fired_at, last_fired_at, resolved_at) VALUES "
+        "('k-sent-old', 'FRESHNESS', 'RESOLVED', 'CRITICAL', "
+        "NOW() - INTERVAL '101 days', NOW() - INTERVAL '100 days', NOW() - INTERVAL '100 days'), "
+        "('k-aband-old', 'DEAD_LETTER', 'RESOLVED', 'CRITICAL', "
+        "NOW() - INTERVAL '101 days', NOW() - INTERVAL '100 days', NOW() - INTERVAL '100 days'), "
+        "('k-pend-pin', 'CONNECTOR_FAILED', 'RESOLVED', 'CRITICAL', "
+        "NOW() - INTERVAL '101 days', NOW() - INTERVAL '100 days', NOW() - INTERVAL '100 days'), "
+        "('k-claim-pin', 'TOMBSTONE_STUCK', 'RESOLVED', 'WARNING', "
+        "NOW() - INTERVAL '101 days', NOW() - INTERVAL '100 days', NOW() - INTERVAL '100 days')"
+    )
+    e_sent, e_aband, e_pend, e_claim, e_recent = [str(uuid.uuid4()) for _ in range(5)]
+    cur.execute(
+        "INSERT INTO meta.alert_outbox "
+        "(event_id, alert_key, alert_type, event_type, severity, payload, status, attempts, "
+        "sent_at, last_attempt_at, created_at) VALUES "
+        "(%s, 'k-sent-old', 'FRESHNESS', 'ALERT_RESOLVED', 'CRITICAL', '{}', 'SENT', 1, "
+        "NOW() - INTERVAL '95 days', NOW() - INTERVAL '95 days', NOW() - INTERVAL '95 days'), "
+        "(%s, 'k-aband-old', 'DEAD_LETTER', 'ALERT_RESOLVED', 'CRITICAL', '{}', 'ABANDONED', 10, "
+        "NULL, NOW() - INTERVAL '95 days', NOW() - INTERVAL '96 days'), "
+        "(%s, 'k-pend-pin', 'CONNECTOR_FAILED', 'ALERT_RESOLVED', 'CRITICAL', '{}', 'PENDING', 1, "
+        "NULL, NOW() - INTERVAL '95 days', NOW() - INTERVAL '95 days'), "
+        "(%s, 'k-claim-pin', 'TOMBSTONE_STUCK', 'ALERT_RESOLVED', 'WARNING', '{}', 'CLAIMED', 1, "
+        "NULL, NULL, NOW() - INTERVAL '95 days'), "
+        "(%s, 'k-sent-old', 'FRESHNESS', 'ALERT_FIRING', 'CRITICAL', '{}', 'SENT', 1, "
+        "NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 day')",
+        (e_sent, e_aband, e_pend, e_claim, e_recent),
+    )
+    conn.commit()
+
+    purged = purge_alert_history(conn, config=AlertConfig(retention_days=90))
+    assert purged == {"purged_outbox_rows": 2, "purged_state_rows": 2}
+
+    cur.execute("SELECT event_id::text, status FROM meta.alert_outbox ORDER BY status, event_id")
+    assert {r[0]: r[1] for r in cur.fetchall()} == {e_pend: "PENDING", e_claim: "CLAIMED", e_recent: "SENT"}
+
+    cur.execute("SELECT alert_key FROM meta.alert_state ORDER BY alert_key")
+    assert [r[0] for r in cur.fetchall()] == ["k-claim-pin", "k-pend-pin"]
+    conn.commit()
+
+
+def test_grouped_outbox_pending_and_claimed_protects_resolved_state_from_purge(conn, alert_sandbox):
+    """Pending or claimed grouped outbox events protect related resolved alert states from purging."""
+    cur = conn.cursor()
+    grp_res_id = str(uuid.uuid4())
+    grp_fire_id = str(uuid.uuid4())
+
+    cur.execute(
+        """
+        WITH t AS (
+            SELECT NOW() - INTERVAL '100 days' AS t_res,
+                   NOW() - INTERVAL '110 days' AS t_fire
+        ),
+        s1 AS (
+            INSERT INTO meta.alert_state (
+                alert_key, alert_type, status, severity, first_fired_at, last_fired_at, resolved_at
+            )
+            SELECT 'freshness:grp:loan', 'FRESHNESS', 'RESOLVED', 'CRITICAL',
+                   t.t_fire, t.t_res, t.t_res
+            FROM t
+        ),
+        s2 AS (
+            INSERT INTO meta.alert_state (
+                alert_key, alert_type, status, severity, first_fired_at, last_fired_at, resolved_at
+            )
+            SELECT 'dead_letter:grp:client', 'DEAD_LETTER', 'RESOLVED', 'CRITICAL',
+                   t.t_fire, t.t_res, t.t_res
+            FROM t
+        ),
+        o1 AS (
+            INSERT INTO meta.alert_outbox (
+                event_id, alert_key, alert_type, event_type, severity, payload, status, created_at
+            )
+            SELECT %s, 'group:FRESHNESS', 'FRESHNESS', 'ALERT_RESOLVED', 'CRITICAL', '{}', 'PENDING', t.t_res
+            FROM t
+        )
+        INSERT INTO meta.alert_outbox (
+            event_id, alert_key, alert_type, event_type, severity, payload, status, created_at
+        )
+        SELECT %s, 'group:DEAD_LETTER', 'DEAD_LETTER', 'ALERT_FIRING', 'CRITICAL', '{}', 'PENDING', t.t_fire
+        FROM t
+        """,
+        (grp_res_id, grp_fire_id),
+    )
+    conn.commit()
+
+    # 1. PENDING grouped events protect both resolved alert states from purging
+    res1 = purge_alert_history(conn, retention_days=90)
+    assert res1 == {"purged_outbox_rows": 0, "purged_state_rows": 0}
+    cur.execute("SELECT COUNT(*) FROM meta.alert_state")
+    assert cur.fetchone()[0] == 2
+    conn.commit()
+
+    # 2. CLAIMED grouped event also protects resolved alert states
+    cur.execute(
+        "UPDATE meta.alert_outbox SET status = 'CLAIMED', claimed_at = NOW() WHERE event_id = %s",
+        (grp_res_id,),
+    )
+    conn.commit()
+    res2 = purge_alert_history(conn, retention_days=90)
+    assert res2 == {"purged_outbox_rows": 0, "purged_state_rows": 0}
+    cur.execute("SELECT COUNT(*) FROM meta.alert_state")
+    assert cur.fetchone()[0] == 2
+    conn.commit()
+
+    # 3. Transition grouped events to terminal states past retention (one SENT, one ABANDONED)
+    cur.execute(
+        """
+        UPDATE meta.alert_outbox
+        SET status = CASE WHEN event_id = %s THEN 'SENT' ELSE 'ABANDONED' END,
+            sent_at = CASE WHEN event_id = %s THEN NOW() - INTERVAL '95 days' ELSE NULL END,
+            last_attempt_at = NOW() - INTERVAL '95 days'
+        WHERE event_id IN (%s, %s)
+        """,
+        (grp_res_id, grp_res_id, grp_res_id, grp_fire_id),
+    )
+    conn.commit()
+
+    # 4. Terminal grouped event allows cleanup after retention expires
+    res3 = purge_alert_history(conn, retention_days=90)
+    assert res3 == {"purged_outbox_rows": 2, "purged_state_rows": 2}
+    cur.execute("SELECT COUNT(*) FROM meta.alert_state")
+    assert cur.fetchone()[0] == 0
+    cur.execute("SELECT COUNT(*) FROM meta.alert_outbox")
+    assert cur.fetchone()[0] == 0
+    conn.commit()
+
+
+def test_alert_evaluate_partial_recovery_integration(conn, source, alert_sandbox):
+    """Test partial recovery: some alerts resolve while others stay firing, with storm grouping."""
+    assign(conn, source, "m_loan")
+    assign(conn, source, "m_client")
+    assign(conn, source, "batch_job_instance")
+    assign(conn, source, "m_loan_transaction")
+
+    cur = conn.cursor()
+    cur.execute("DELETE FROM meta.ingestion_audit")
+    dl_table1 = f"it_dl_{uuid.uuid4().hex[:8]}"
+    dl_table2 = f"it_dl_{uuid.uuid4().hex[:8]}"
+    cur.execute(
+        """
+        INSERT INTO meta.ingestion_audit (table_name, writer_id, minute_bucket, events_dead_lettered)
+        VALUES (%s, 'it-writer', NOW(), 25),
+               (%s, 'it-writer', NOW(), 30)
+        """,
+        (dl_table1, dl_table2),
+    )
+    conn.commit()
+
+    try:
+        # group_threshold = 3: 4 FRESHNESS > 3 -> grouped, 2 DEAD_LETTER <= 3 -> individual
+        cfg = AlertConfig(group_threshold=3, group_sample_size=2)
+        summary1 = evaluate_alerts(conn, cfg)
+        assert summary1["active_count"] == 6
+        assert summary1["new_firing"] == 6
+        assert summary1["suppressed_firing"] == 0
+        assert summary1["resolved"] == 0
+        assert summary1["outbox_events"] == 3  # 1 grouped FRESHNESS + 2 individual DEAD_LETTER
+
+        cur.execute("SELECT alert_key, status FROM meta.alert_state")
+        states1 = dict(cur.fetchall())
+        assert len(states1) == 6
+        assert all(s == "FIRING" for s in states1.values())
+
+        # Continuous firing: zero duplicate outbox events
+        summary_cont = evaluate_alerts(conn, cfg)
+        assert summary_cont["active_count"] == 6
+        assert summary_cont["new_firing"] == 0
+        assert summary_cont["suppressed_firing"] == 6
+        assert summary_cont["resolved"] == 0
+        assert summary_cont["outbox_events"] == 0
+
+        # Partial recovery: resolve 2 FRESHNESS and 1 DEAD_LETTER
+        for t in ("m_loan", "m_client"):
+            cur.execute(
+                """
+                INSERT INTO meta.ingestion_progress
+                (source_id, table_name, target, writer_id, engine, last_applied_at)
+                VALUES (%s, %s, 'prod', 'it-writer', 'KAFKA', NOW())
+                """,
+                (source, t),
+            )
+        cur.execute("DELETE FROM meta.ingestion_audit WHERE table_name = %s", (dl_table2,))
+        conn.commit()
+
+        # Remaining active: 2 FRESHNESS + 1 DEAD_LETTER = 3 active
+        # Resolved: 2 FRESHNESS (<= 3 threshold -> individual) + 1 DEAD_LETTER (<= 3 -> individual) = 3 outbox
+        summary_partial = evaluate_alerts(conn, cfg)
+        assert summary_partial["active_count"] == 3
+        assert summary_partial["new_firing"] == 0
+        assert summary_partial["suppressed_firing"] == 3
+        assert summary_partial["resolved"] == 3
+        assert summary_partial["outbox_events"] == 3
+
+        # Confirm still-active alerts remain FIRING
+        still_active_keys = {
+            f"freshness:{source}:batch_job_instance",
+            f"freshness:{source}:m_loan_transaction",
+            f"dead_letter:{dl_table1}",
+        }
+        resolved_keys = {
+            f"freshness:{source}:m_loan",
+            f"freshness:{source}:m_client",
+            f"dead_letter:{dl_table2}",
+        }
+        cur.execute("SELECT alert_key, status FROM meta.alert_state")
+        states2 = dict(cur.fetchall())
+        for k in still_active_keys:
+            assert states2[k] == "FIRING", f"Expected {k} to remain FIRING"
+        for k in resolved_keys:
+            assert states2[k] == "RESOLVED", f"Expected {k} to be RESOLVED"
+
+        # Confirm only resolved alerts generated recovery notifications
+        cur.execute("SELECT alert_key FROM meta.alert_outbox WHERE event_type = 'ALERT_RESOLVED'")
+        recovery_keys = {r[0] for r in cur.fetchall()}
+        assert recovery_keys == resolved_keys
+
+        # Continuous state after partial recovery: 0 new notifications
+        summary_cont2 = evaluate_alerts(conn, cfg)
+        assert summary_cont2["active_count"] == 3
+        assert summary_cont2["suppressed_firing"] == 3
+        assert summary_cont2["resolved"] == 0
+        assert summary_cont2["outbox_events"] == 0
+
+        # Complete resolution of remaining alerts
+        for t in ("batch_job_instance", "m_loan_transaction"):
+            cur.execute(
+                """
+                INSERT INTO meta.ingestion_progress
+                (source_id, table_name, target, writer_id, engine, last_applied_at)
+                VALUES (%s, %s, 'prod', 'it-writer', 'KAFKA', NOW())
+                """,
+                (source, t),
+            )
+        cur.execute("DELETE FROM meta.ingestion_audit WHERE table_name = %s", (dl_table1,))
+        conn.commit()
+
+        summary_final = evaluate_alerts(conn, cfg)
+        assert summary_final["active_count"] == 0
+        assert summary_final["resolved"] == 3
+        assert summary_final["outbox_events"] == 3
+
+        cur.execute("SELECT COUNT(*) FROM meta.alert_state WHERE status = 'FIRING'")
+        assert cur.fetchone()[0] == 0
+        conn.commit()
+    finally:
+        conn.rollback()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM meta.ingestion_progress WHERE source_id = %s", (source,))
+        cur.execute("DELETE FROM meta.ingestion_audit WHERE table_name IN (%s, %s)", (dl_table1, dl_table2))
+        conn.commit()
+
+
+def test_alert_outbox_stale_worker_fenced_after_other_worker_commits_sent(conn, alert_sandbox, monkeypatch):
+    """When Worker B reclaims an expired lease and successfully commits SENT, a resumed Worker A is fenced."""
+    cur = conn.cursor()
+    e_stale = str(uuid.uuid4())
+    cur.execute(
+        "INSERT INTO meta.alert_outbox (event_id, alert_key, alert_type, event_type, severity, payload) "
+        "VALUES (%s, 'k-stale-sent', 'FRESHNESS', 'ALERT_FIRING', 'CRITICAL', %s)",
+        (e_stale, json.dumps({"event_id": e_stale})),
+    )
+    conn.commit()
+
+    w_a, w_b = connect(_cfg()), connect(_cfg())
+    try:
+        a_in_http = threading.Event()
+        release_a = threading.Event()
+        a_tid: list[int] = []
+
+        def worker_open(req, timeout=10.0):
+            if threading.get_ident() == a_tid[0]:
+                a_in_http.set()
+                release_a.wait(timeout=15)
+            resp = MagicMock()
+            resp.status = 200
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+
+        monkeypatch.setattr(alerts._WEBHOOK_OPENER, "open", worker_open)
+        cfg = AlertConfig(
+            webhook_url="https://hooks.example.com/alerts",
+            webhook_timeout_seconds=1.0,
+            claim_lease_seconds=300,
+            max_attempts=10,
+        )
+
+        res_a: dict = {}
+
+        def run_a():
+            a_tid.append(threading.get_ident())
+            res_a.update(flush_outbox(w_a, cfg, limit=1))
+
+        ta = threading.Thread(target=run_a)
+        ta.start()
+        assert a_in_http.wait(timeout=10)
+
+        # Worker A has claimed the record. Backdate claimed_at past lease
+        cur.execute(
+            "UPDATE meta.alert_outbox SET claimed_at = NOW() - INTERVAL '20 minutes' WHERE event_id = %s",
+            (e_stale,),
+        )
+        conn.commit()
+
+        # Worker B runs, reclaims the expired lease, delivers HTTP 200, and commits SENT
+        res_b = flush_outbox(w_b, cfg, limit=1)
+        assert res_b == {"dispatched": 1, "failed": 0, "abandoned": 0, "reclaimed": 1, "status": "processed"}
+
+        cur.execute("SELECT status, attempts, sent_at FROM meta.alert_outbox WHERE event_id = %s", (e_stale,))
+        st_b, att_b, sent_at_b = cur.fetchone()
+        assert st_b == "SENT"
+        assert att_b == 2  # 1 initial reclaim attempt + 1 dispatch attempt
+        assert sent_at_b is not None
+        conn.commit()
+
+        # Resume Worker A: its outcome update must match 0 rows and cannot overwrite Worker B's commit
+        release_a.set()
+        ta.join(timeout=10)
+        assert res_a["dispatched"] == 0
+
+        # Verify database record: status remains SENT, attempts is NOT incremented, sent_at is unchanged
+        cur.execute(
+            "SELECT status, attempts, sent_at, last_error FROM meta.alert_outbox WHERE event_id = %s",
+            (e_stale,),
+        )
+        st_final, att_final, sent_at_final, last_err = cur.fetchone()
+        assert st_final == "SENT"
+        assert att_final == 2, "Worker A must not increment attempts after being fenced"
+        assert sent_at_final == sent_at_b, "Worker A must not overwrite sent_at"
+        assert last_err is None
+        conn.commit()
+    finally:
+        w_a.close()
+        w_b.close()
