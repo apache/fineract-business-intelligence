@@ -45,7 +45,7 @@ under the License.
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <kafka.version>4.1.1</kafka.version>
+    <kafka.version>4.1.2</kafka.version>
     <postgresql.version>42.7.13</postgresql.version>
     <hikaricp.version>6.3.0</hikaricp.version>
     <jackson.version>2.20.0</jackson.version>
