@@ -161,7 +161,7 @@ Python-only deployments do not need Kafka. Nothing in the CDC stack starts unles
 | Workflows | `airflow/dags/` | Scheduled and manual operations |
 | Transformations | `dbt/` | Models, metric macros, tests |
 | Dashboards | `superset/`, `docker/superset/` | Datasets, charts, row-level security |
-| Scale references | `compose.kafka-cluster.yaml`, `deploy/k8s/` | Multi-broker and Kubernetes examples (not tested) |
+| Scale references | `compose.kafka-cluster.yaml`, `deploy/k8s/` | Multi-broker and Kubernetes examples (deployment untested) |
 
 ---
 
@@ -668,7 +668,7 @@ Everything is configured through environment variables (see `.env.example` for t
 | dbt run lock | Lease of the run lock | `dbt_run_lease_minutes` in `meta.platform_settings` (default 360) | A second `dbt run` or `dbt build` fails at start while another holds the lock; a crashed run's lease expires |
 | Change log | Retention of `meta.entity_change_log` | `change_log_retention_days`, `cursor_stale_days`, `progress_retention_days`, `ownership_audit_retention_days` in `meta.platform_settings` | The change log is partitioned by day and whole partitions are dropped by `fbi_maintenance` |
 
-The slowest stage sets the speed, and it is usually the warehouse. For regional topologies, Kafka on Kubernetes (Strimzi) and lag-based autoscaling (KEDA), see the reference manifests in `deploy/k8s/`. They are examples and have not been tested.
+The slowest stage sets the speed, and it is usually the warehouse. For regional topologies, Kafka on Kubernetes (Strimzi) and lag-based autoscaling (KEDA), see the reference manifests in `deploy/k8s/`. CI checks their schemas and lints them. See [Testing & Quality Guide](testing.md#kubernetes-manifests) for the local check.
 
 ---
 
@@ -976,7 +976,7 @@ docker exec fineract-bi-fineract-db psql -U root -d postgres -c "DROP DATABASE f
 
 - Measured on a laptop with synthetic events. No 24-hour soak test and no server-class hardware run.
 - Multi-broker Kafka (RF=3) is configured but not fault-tested, and source-database failover is not drilled.
-- The Kubernetes manifests in `deploy/k8s/` and `compose.kafka-cluster.yaml` are references that have not been tested.
+- Live deployments of the Kubernetes manifests in `deploy/k8s/` and the multi-broker `compose.kafka-cluster.yaml` remain untested.
 - Secret references support allowlisted `env:` names and `file:` paths below `FBI_SECRET_DIR`. A Vault-style resolver is a follow-up.
 - A mart that falls behind keeps its entries in `meta.dbt_mart_dirty` until it catches up. A mart that is dropped from the project must have its row removed from `meta.dbt_mart_cursor`, or the log is never pruned. After upgrading from the single-cursor design, run one `dbt build --full-refresh`.
 - The sink and the Python extractor run as the **engine** role (`WAREHOUSE_ENGINE_USER`). It can write `raw` and `raw_shadow`, offsets, watermarks, progress and the change log, and read the control tables, but cannot change ownership, the audit trail, platform settings, the registry or reconciliation records. dbt, Airflow and the control-plane CLI use the **loader** role. The Compose `extractor` service also carries loader credentials because it doubles as the host for `cpc`; give production extraction workers the engine credentials only.
