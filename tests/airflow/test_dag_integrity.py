@@ -83,3 +83,13 @@ def test_reconciler_maps_over_shards(dagbag):
     dag = dagbag.dags["fbi_connector_reconciler"]
     assert {"plan_shards", "reconcile_shard"} <= set(dag.task_ids)
     assert dag.max_active_runs == 1
+
+
+def test_freshness_monitor_runs_alerts_before_freshness_check(dagbag):
+    dag = dagbag.dags["fbi_freshness_monitor"]
+    assert {"evaluate_and_dispatch_alerts", "check_freshness"} <= set(dag.task_ids)
+    assert dag.max_active_runs == 1
+    alerts_task = dag.get_task("evaluate_and_dispatch_alerts")
+    check_task = dag.get_task("check_freshness")
+    assert "check_freshness" in alerts_task.downstream_task_ids
+    assert "evaluate_and_dispatch_alerts" in check_task.upstream_task_ids

@@ -23,6 +23,7 @@ from collections.abc import Iterable
 
 from controlplane import reconcile as data_reconcile
 from controlplane import secrets
+from controlplane.alerts import AlertConfig, evaluate_alerts, flush_outbox, purge_alert_history
 from controlplane.connectors import CdcSettings
 from controlplane.contract import load_contract
 from controlplane.db import connect, rows_as_dicts, source_pg_config, warehouse_config_from_env
@@ -112,6 +113,22 @@ def freshness_breaches(slo_seconds: int | None = None) -> list[dict]:
         return rows
     finally:
         conn.close()
+
+
+def evaluate_and_dispatch_alerts() -> dict:
+    config = AlertConfig.from_env()
+    if not config.webhook_url:
+        return {
+            "evaluation": {"status": "disabled"},
+            "outbox": {"dispatched": 0, "failed": 0, "abandoned": 0, "reclaimed": 0, "status": "disabled"},
+        }
+    conn = _wh()
+    try:
+        evaluation = evaluate_alerts(conn, config)
+        outbox = flush_outbox(conn, config)
+    finally:
+        conn.close()
+    return {"evaluation": evaluation, "outbox": outbox}
 
 
 def apply_ownership_action(
@@ -275,6 +292,7 @@ def source_reconcile_shard(index: int, count: int, max_discrepancies: int = 0) -
 def maintenance() -> dict:
     conn = _wh()
     try:
+        purged_alerts = purge_alert_history(conn)
         conn.autocommit = True
         cur = conn.cursor()
         cur.execute("SELECT meta.ensure_change_log_partitions()")
@@ -303,4 +321,5 @@ def maintenance() -> dict:
         "ownership_audit_rows": purged_audit,
         "reconciliation": purged_recon,
         "replay_ledger_rows": purged_replay,
+        "alert_history": purged_alerts,
     }
