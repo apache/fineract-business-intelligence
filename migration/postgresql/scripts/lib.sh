@@ -120,9 +120,21 @@ start_engine() {
   for _ in $(seq 60); do curl -sf localhost:8080/overview > /dev/null 2>&1 && return 0; sleep 2; done
   echo "the SeaTunnel engine didn't start, see $SEATUNNEL_HOME/logs/" >&2; exit 1
 }
-# One sync per tenant database, each with its own name and its own range of MariaDB replica ids.
+# One sync per tenant database, each with its own name and its own range of replica ids (server-id).
 CDC_JOB_NAME=fineract-cdc-sync-$DB
-CDC_SERVER_IDS="$(( 5400 + $(cksum <<< "$DB" | cut -d' ' -f1) % 400 * 10 ))-$(( 5404 + $(cksum <<< "$DB" | cut -d' ' -f1) % 400 * 10 ))"
+# The replica ids of this tenant's sync: the next free block of 5 from 5400, given once and kept in
+# $OUT/cdc-server-ids, so no two tenants share ids and a tenant keeps its block. CDC_SERVER_IDS (a range such as
+# 7000-7004) overrides it, e.g. when the source has replicas with ids in that range.
+cdc_server_ids() {
+  if [ -n "${CDC_SERVER_IDS:-}" ]; then echo "$CDC_SERVER_IDS"; return; fi
+  if [ ! -s "$OUT/cdc-server-ids" ]; then
+    local last first
+    last=$(cat out/cdc-server-ids out/*/cdc-server-ids 2>/dev/null | cut -d- -f2 | sort -n | tail -1)
+    first=$(( ${last:-5399} + 1 ))
+    echo "$first-$(( first + 4 ))" > "$OUT/cdc-server-ids"
+  fi
+  cat "$OUT/cdc-server-ids"
+}
 # The id of the CDC job that ran last, kept so a resume restores that job and not some other checkpoint.
 CDC_JOB_FILE=$OUT/cdc-job-id
 # Id of the running CDC job (empty if none); found by name, since a job restored from a checkpoint gets a new id.

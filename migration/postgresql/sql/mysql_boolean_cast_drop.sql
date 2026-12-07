@@ -15,5 +15,12 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
--- Removes the cast sql/mysql_boolean_cast.sql adds for a copy from MySQL.
-DROP CAST IF EXISTS (smallint AS boolean);
+-- Removes the cast sql/mysql_boolean_cast.sql adds for a copy from MySQL: only the one it created (marked by
+-- its comment), never a cast that was there before.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_cast c WHERE c.castsource = 'smallint'::regtype AND c.casttarget = 'boolean'::regtype
+             AND obj_description(c.oid, 'pg_cast') LIKE 'fineract-migration:%') THEN
+    DROP CAST (smallint AS boolean);
+  END IF;
+END $$;

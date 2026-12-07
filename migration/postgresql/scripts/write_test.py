@@ -52,13 +52,13 @@ TABLES = ["m_client", "m_loan", "m_loan_transaction", "m_savings_account_transac
 
 
 class Api:
-    def __init__(self, base):
-        self.base = base + "/fineract-provider/api/v1/"
+    def __init__(self, base, tenant):
+        self.base, self.tenant = base + "/fineract-provider/api/v1/", tenant
         self.auth = "Basic " + base64.b64encode(b"mifos:password").decode()
 
     def call(self, method, path, body=None):
         req = urllib.request.Request(self.base + path, method=method, data=json.dumps(body).encode() if body else None,
-                                     headers={"Authorization": self.auth, "Fineract-Platform-TenantId": "default",
+                                     headers={"Authorization": self.auth, "Fineract-Platform-TenantId": self.tenant,
                                               "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, context=CTX, timeout=120) as r:
@@ -75,13 +75,20 @@ def main():
     p.add_argument("--savings", type=int, default=6, help="an active savings account")
     p.add_argument("--engine", choices=["postgres", "mariadb", "mysql"], default="postgres",
                    help="the database behind --target (mariadb and mysql: the source, see SOURCE_ENGINE)")
+    p.add_argument("--tenant", default="default", help="the tenant identifier the API calls use")
+    p.add_argument("--time-zone", help="the tenant's time zone for business dates (default: from the tenant store)")
     p.add_argument("--no-ddl", action="store_true", help="don't create a datatable (no schema change)")
     p.add_argument("--datatable", default="m_loan_YGBJQ",
                    help="a copied multi-row loan datatable with a varchar column itsAString (the seed's)")
     a = p.parse_args()
-    api = Api(a.target)
+    api = Api(a.target, a.tenant)
 
-    db = dbconn.target(a.database) if a.engine == "postgres" else dbconn.source(a.database)
+    side = dbconn.target if a.engine == "postgres" else dbconn.source
+    db = side(a.database)
+    zone = a.time_zone or side(dbconn.TENANT_STORE).value(
+        f"SELECT timezone_id FROM tenants WHERE identifier = '{a.tenant.replace(chr(39), chr(39) * 2)}';")
+    if not zone:
+        sys.exit(f"FAILED: tenant {a.tenant} is not in {dbconn.TENANT_STORE}; pass --time-zone.")
     rows = db.rows
 
     q = db.quote
@@ -90,7 +97,7 @@ def main():
         found = rows(" UNION ALL ".join(f"SELECT COALESCE(MAX(id), 0) FROM {q(t)}" for t in tables))
         return {t: r[0] for t, r in zip(tables, found, strict=True)}
     before = max_ids()
-    today = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %B %Y")  # the tenant's time zone
+    today = datetime.datetime.now(ZoneInfo(zone)).strftime("%d %B %Y")  # the tenant's business date
     failed = 0
 
     def step(name, method, path, body=None, expect_ok=True):

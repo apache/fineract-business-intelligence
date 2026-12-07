@@ -56,7 +56,7 @@ took "$t"
 boolean_cast_on   # MySQL source; removed at cutover
 t=$(date +%s); step "3. generate the CDC job"
 python3 -I scripts/gen_seatunnel_cdc_job.py --database "$DB" --out "$OUT/cdc-sync.conf" --out-dir "$OUT" \
-  --job-name "$CDC_JOB_NAME" --server-ids "$CDC_SERVER_IDS" > "$OUT/cdc-job.txt"
+  --job-name "$CDC_JOB_NAME" --server-ids "$(cdc_server_ids)" > "$OUT/cdc-job.txt"
 schema_columns > "$OUT/cdc-columns-at-start.tsv"
 took "$t"
 sed 's/^/     /' "$OUT/cdc-job.txt"

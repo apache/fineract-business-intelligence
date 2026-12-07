@@ -110,6 +110,9 @@ def main():
         by_table.setdefault(t, []).append((c, dt))
 
     where = json.loads((ROOT / a.where).read_text()) if a.where else {}
+    # One flag for the whole job is enough: SeaTunnel's JDBC sink only upserts into tables with a primary key and
+    # inserts into tables without one (m_trial_balance, BATCH_JOB_EXECUTION_PARAMS), whose rows the follow-up
+    # deleted first. A table with a key that is copied again in full was truncated, so upserting there inserts.
     upsert = any(w.get("upsert") for w in where.values())
 
     def entry(t):

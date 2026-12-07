@@ -18,10 +18,12 @@
 -- MySQL source only (scripts/lib.sh runs it while copying). MySQL 8 declares Fineract's boolean columns as plain
 -- TINYINT (MariaDB keeps TINYINT(1), which the driver reads as a boolean), so SeaTunnel sends them as smallint,
 -- which PostgreSQL won't put into a boolean column. This cast lets it, through text: 0 and 1 become false and
--- true, any other value fails. sql/mysql_boolean_cast_drop.sql removes it when the copy is done.
+-- true, any other value fails. sql/mysql_boolean_cast_drop.sql removes it when the copy is done. A cast that
+-- was there before is left alone; the one created here is marked with a comment, so only that one is dropped.
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_cast WHERE castsource = 'smallint'::regtype AND casttarget = 'boolean'::regtype) THEN
     CREATE CAST (smallint AS boolean) WITH INOUT AS ASSIGNMENT;
+    COMMENT ON CAST (smallint AS boolean) IS 'fineract-migration: temporary, for a copy from MySQL';
   END IF;
 END $$;
