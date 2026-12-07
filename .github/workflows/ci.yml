@@ -95,6 +95,9 @@ jobs:
       - name: Python syntax check - scripts
         run: python -m py_compile scripts/check_licenses.py
 
+      - name: Python syntax check - PostgreSQL migration scripts
+        run: python -m py_compile migration/postgresql/scripts/*.py
+
       - name: Lint - ruff
         run: ruff check .
 
@@ -116,7 +119,9 @@ jobs:
             scripts/verify_extraction.sh \
             scripts/bootstrap_cdc_sources.sh \
             loadtest/run_stages.sh \
-            loadtest/verify_incremental_equivalence.sh
+            loadtest/verify_incremental_equivalence.sh \
+            migration/postgresql/config/postgresql/initdb/01-init.sh \
+            migration/postgresql/scripts/*.sh
 
       - name: Lint - sqlfluff
         run: |

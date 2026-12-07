@@ -1,0 +1,238 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Test setup for the MariaDB/MySQL -> PostgreSQL migration scripts (see README.md), not a production setup:
+# Fineract connects as root and runs with the "test" Spring profile, which seeding with integration tests needs.
+# Every Fineract runs the official Apache Fineract release jar from ./downloads.
+# Data directories live under ./data so they stay out of Docker's own storage.
+name: fineract-pg-migration
+
+x-fineract: &fineract
+  image: azul/zulu-openjdk-alpine:25-jre-headless
+  user: "1000:1000"
+  tmpfs:
+    - /tmp:rw,nosuid,size=256m
+  command: ["java", "-Dloader.path=/app/plugins", "-jar", "/app/fineract-provider.jar"]
+  healthcheck:
+    test: ["CMD", "nc", "-z", "localhost", "8443"]
+    interval: 10s
+    timeout: 2s
+    retries: 60
+
+x-fineract-env: &fineract-env
+  FINERACT_NODE_ID: "1"
+  FINERACT_SERVER_SSL_ENABLED: "true"
+  FINERACT_INSECURE_HTTP_CLIENT: "true"
+  FINERACT_CONTENT_FILESYSTEM_ROOT_FOLDER: /tmp
+  FINERACT_DEFAULT_TENANTDB_IDENTIFIER: default
+  FINERACT_DEFAULT_TENANTDB_NAME: fineract_default
+  FINERACT_DEFAULT_TENANTDB_DESCRIPTION: Default Demo Tenant
+  FINERACT_DEFAULT_TENANTDB_TIMEZONE: Asia/Kolkata
+  FINERACT_DEFAULT_MASTER_PASSWORD: ${FINERACT_DEFAULT_MASTER_PASSWORD}
+  FINERACT_MANAGEMENT_ENDPOINT_WEB_EXPOSURE_INCLUDE: health,info
+  # The integration tests used for seeding need the endpoints of the "test" profile.
+  SPRING_PROFILES_ACTIVE: test
+  JAVA_TOOL_OPTIONS: >-
+    -Xmx1536m -XX:+UseContainerSupport -Duser.timezone=UTC -Dfile.encoding=UTF-8
+    --add-exports=java.naming/com.sun.jndi.ldap=ALL-UNNAMED
+    --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED
+    --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.security=ALL-UNNAMED
+    --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.management/javax.management=ALL-UNNAMED
+    --add-opens=java.naming/javax.naming=ALL-UNNAMED
+
+services:
+  mariadb:
+    image: mariadb:12.2
+    container_name: pgmig-mariadb
+    environment:
+      MARIADB_ROOT_PASSWORD: ${SOURCE_PASSWORD}
+    volumes:
+      - ./config/mariadb/conf.d/server_collation.cnf:/etc/mysql/conf.d/server_collation.cnf:ro
+      - ./config/mariadb/conf.d/mariadb_compat.cnf:/etc/mysql/conf.d/mariadb_compat.cnf:ro
+      # Phase 3b (CDC): binary log on, row-based.
+      - ./config/mariadb/conf.d/binlog.cnf:/etc/mysql/conf.d/binlog.cnf:ro
+      - ./config/mariadb/initdb:/docker-entrypoint-initdb.d:ro
+      - ./data/mariadb:/var/lib/mysql
+    ports:
+      - "127.0.0.1:3306:3306"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--su-mysql", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  fineract-mariadb:
+    <<: *fineract
+    container_name: pgmig-fineract-mariadb
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    volumes:
+      - ./downloads/fineract-provider-${FINERACT_VERSION}.jar:/app/fineract-provider.jar:ro
+      # MariaDB's JDBC driver is LGPL, so Apache Fineract can't ship it; we add it ourselves.
+      - ./downloads/mariadb-java-client-${MARIADB_DRIVER_VERSION}.jar:/app/plugins/mariadb-java-client.jar:ro
+    environment:
+      <<: *fineract-env
+      FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME: org.mariadb.jdbc.Driver
+      FINERACT_HIKARI_JDBC_URL: jdbc:mariadb://mariadb:3306/fineract_tenants
+      FINERACT_HIKARI_USERNAME: root
+      FINERACT_HIKARI_PASSWORD: ${SOURCE_PASSWORD}
+      FINERACT_DEFAULT_TENANTDB_HOSTNAME: mariadb
+      FINERACT_DEFAULT_TENANTDB_PORT: "3306"
+      FINERACT_DEFAULT_TENANTDB_UID: root
+      FINERACT_DEFAULT_TENANTDB_PWD: ${SOURCE_PASSWORD}
+      # MARIADB_JOBS=false keeps scheduled jobs off, so both sides stay still while they are compared.
+      FINERACT_MODE_BATCH_MANAGER_ENABLED: ${MARIADB_JOBS:-true}
+      FINERACT_MODE_BATCH_WORKER_ENABLED: ${MARIADB_JOBS:-true}
+    ports:
+      - "127.0.0.1:8443:8443"
+
+  # Rollback after go-live: creates an empty MariaDB schema of the same release to copy PostgreSQL back into
+  # (scripts/rollback_to_mariadb.sh runs it with its own tenant store and database names), then exits.
+  fineract-mariadb-schema:
+    <<: *fineract
+    container_name: pgmig-fineract-mariadb-schema
+    restart: "no"
+    healthcheck:
+      disable: true
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    volumes:
+      - ./downloads/fineract-provider-${FINERACT_VERSION}.jar:/app/fineract-provider.jar:ro
+      - ./downloads/mariadb-java-client-${MARIADB_DRIVER_VERSION}.jar:/app/plugins/mariadb-java-client.jar:ro
+    environment:
+      <<: *fineract-env
+      SPRING_PROFILES_ACTIVE: liquibase-only
+      FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME: org.mariadb.jdbc.Driver
+      FINERACT_HIKARI_JDBC_URL: jdbc:mariadb://mariadb:3306/${SCHEMA_TENANT_STORE:-fineract_tenants_rollback}
+      FINERACT_HIKARI_USERNAME: root
+      FINERACT_HIKARI_PASSWORD: ${SOURCE_PASSWORD}
+      FINERACT_DEFAULT_TENANTDB_NAME: ${SCHEMA_DATABASE:-fineract_rollback}
+      FINERACT_DEFAULT_TENANTDB_HOSTNAME: mariadb
+      FINERACT_DEFAULT_TENANTDB_PORT: "3306"
+      FINERACT_DEFAULT_TENANTDB_UID: root
+      FINERACT_DEFAULT_TENANTDB_PWD: ${SOURCE_PASSWORD}
+
+  # MySQL as the source instead of MariaDB (docker compose --profile mysql ...; the scripts with
+  # SOURCE_ENGINE=mysql). Same release jar; MySQL Connector/J is GPL, so users download it themselves.
+  mysql:
+    profiles: [mysql]
+    image: mysql:8.4
+    container_name: pgmig-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${SOURCE_PASSWORD}
+    volumes:
+      - ./config/mysql/conf.d/server_collation.cnf:/etc/mysql/conf.d/server_collation.cnf:ro
+      - ./config/mysql/conf.d/binlog.cnf:/etc/mysql/conf.d/binlog.cnf:ro
+      - ./config/mysql/initdb:/docker-entrypoint-initdb.d:ro
+      - ./data/mysql:/var/lib/mysql
+    ports:
+      - "127.0.0.1:3307:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$${MYSQL_ROOT_PASSWORD}"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  fineract-mysql:
+    <<: *fineract
+    profiles: [mysql]
+    container_name: pgmig-fineract-mysql
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - ./downloads/fineract-provider-${FINERACT_VERSION}.jar:/app/fineract-provider.jar:ro
+      - ./downloads/mysql-connector-j-${MYSQL_DRIVER_VERSION:-9.7.0}.jar:/app/plugins/mysql-connector-j.jar:ro
+    environment:
+      <<: *fineract-env
+      FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME: com.mysql.cj.jdbc.Driver
+      FINERACT_HIKARI_JDBC_URL: jdbc:mysql://mysql:3306/fineract_tenants
+      FINERACT_HIKARI_USERNAME: root
+      FINERACT_HIKARI_PASSWORD: ${SOURCE_PASSWORD}
+      FINERACT_DEFAULT_TENANTDB_HOSTNAME: mysql
+      FINERACT_DEFAULT_TENANTDB_PORT: "3306"
+      FINERACT_DEFAULT_TENANTDB_UID: root
+      FINERACT_DEFAULT_TENANTDB_PWD: ${SOURCE_PASSWORD}
+      FINERACT_MODE_BATCH_MANAGER_ENABLED: ${MYSQL_JOBS:-true}
+      FINERACT_MODE_BATCH_WORKER_ENABLED: ${MYSQL_JOBS:-true}
+    ports:
+      - "127.0.0.1:8447:8443"
+
+  postgres:
+    image: postgres:18.3
+    container_name: pgmig-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${TARGET_PASSWORD}
+      # Fineract connects as its own non-superuser account, as it would on a managed database.
+      FINERACT_DB_USER: fineract
+      FINERACT_DB_PASS: ${TARGET_APP_PASSWORD}
+      FINERACT_TENANTS_DB_NAME: fineract_tenants
+      FINERACT_TENANT_DEFAULT_DB_NAME: fineract_default
+    volumes:
+      - ./config/postgresql/initdb/01-init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+      - ./data/postgres:/var/lib/postgresql
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-d", "postgres", "-U", "postgres"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  # Phase 2: creates the schema and reference data on the empty PostgreSQL, then exits.
+  fineract-postgres-schema:
+    <<: *fineract
+    container_name: pgmig-fineract-postgres-schema
+    restart: "no"
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./downloads/fineract-provider-${FINERACT_VERSION}.jar:/app/fineract-provider.jar:ro
+    environment: &fineract-postgres-env
+      <<: *fineract-env
+      SPRING_PROFILES_ACTIVE: liquibase-only
+      FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME: org.postgresql.Driver
+      FINERACT_HIKARI_JDBC_URL: jdbc:postgresql://postgres:5432/fineract_tenants
+      FINERACT_HIKARI_USERNAME: fineract
+      FINERACT_HIKARI_PASSWORD: ${TARGET_APP_PASSWORD}
+      FINERACT_DEFAULT_TENANTDB_HOSTNAME: postgres
+      FINERACT_DEFAULT_TENANTDB_PORT: "5432"
+      FINERACT_DEFAULT_TENANTDB_UID: fineract
+      FINERACT_DEFAULT_TENANTDB_PWD: ${TARGET_APP_PASSWORD}
+
+  # Phase 4: Fineract on the copied PostgreSQL data, with scheduled jobs off while it is checked.
+  fineract-postgres:
+    <<: *fineract
+    container_name: pgmig-fineract-postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./downloads/fineract-provider-${FINERACT_VERSION}.jar:/app/fineract-provider.jar:ro
+    environment:
+      <<: *fineract-postgres-env
+      SPRING_PROFILES_ACTIVE: test
+      FINERACT_MODE_BATCH_MANAGER_ENABLED: ${POSTGRES_JOBS:-false}
+      FINERACT_MODE_BATCH_WORKER_ENABLED: ${POSTGRES_JOBS:-false}
+    ports:
+      - "127.0.0.1:8444:8443"
