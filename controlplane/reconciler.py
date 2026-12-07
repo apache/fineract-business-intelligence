@@ -32,6 +32,7 @@ from controlplane.connectors import (
     ObservedConnector,
     build_connector_config,
     config_hash,
+    connector_ready,
     plan_actions,
 )
 from controlplane.contract import Contract
@@ -151,8 +152,10 @@ def reconcile(
         for name in conns
         if source_id_from_connector(name) in state.unknown_sources
     )
-    reachable = [d for d in desired if d.cluster in observed]
-    actions, deferred = plan_actions(reachable, observed, settings, protected)
+    pending_sources = frozenset(
+        d.source_id for d in desired if not connector_ready(d, observed.get(d.cluster, {}).get(d.name))
+    )
+    actions, deferred = plan_actions(desired, observed, settings, protected)
     report.deferred = deferred
 
     for action in actions:
@@ -173,6 +176,7 @@ def reconcile(
                 cleanup_stale_slots(
                     conn, state, observed, shard_index, shard_count, report, connect_source,
                     all_clusters_observed=set(observed) == set(clients),
+                    protected_sources=pending_sources,
                 )
             )
     return report
@@ -261,6 +265,7 @@ def cleanup_stale_slots(
     report,
     connect_source: Callable = pg_connect,
     all_clusters_observed: bool = True,
+    protected_sources: frozenset[str] = frozenset(),
 ) -> list[dict]:
     interval = int(os.getenv("FBI_SLOT_CLEANUP_INTERVAL_MINUTES", "1440"))
     tombstone_interval = int(os.getenv("FBI_TOMBSTONE_RETRY_MINUTES", "30"))
@@ -269,6 +274,8 @@ def cleanup_stale_slots(
     observed_names = {name for conns in observed.values() for name in conns}
     actions: list[dict] = []
     for s in SourceRegistry(conn).list(shard_index=shard_index, shard_count=shard_count):
+        if s.source_id in protected_sources:
+            continue
         if not s.db_host or not s.secret_ref or s.labels.get("synthetic"):
             continue
         inspect, keep = slot_cleanup_decision(s, kafka_sources, desired_slots, state.unknown_sources)
