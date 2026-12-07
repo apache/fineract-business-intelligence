@@ -137,7 +137,7 @@ cdc_server_ids() {
   cat "$OUT/cdc-server-ids"
 }
 # The id of the CDC job that ran last, kept so a resume restores that job and not some other checkpoint.
-CDC_JOB_FILE=$OUT/cdc-job-id
+export CDC_JOB_FILE=$OUT/cdc-job-id
 # Id of the running CDC job (empty if none); found by name, since a job restored from a checkpoint gets a new id.
 # Both print nothing (and succeed) when the engine is down or doesn't know the job.
 cdc_running_job() {
