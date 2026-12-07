@@ -129,7 +129,8 @@ cdc_server_ids() {
   if [ -n "${CDC_SERVER_IDS:-}" ]; then echo "$CDC_SERVER_IDS"; return; fi
   if [ ! -s "$OUT/cdc-server-ids" ]; then
     local last first
-    last=$(cat out/cdc-server-ids out/*/cdc-server-ids 2>/dev/null | cut -d- -f2 | sort -n | tail -1)
+    # (Some of these files don't exist yet: that is not an error.)
+    last=$({ cat out/cdc-server-ids out/*/cdc-server-ids 2>/dev/null || true; } | cut -d- -f2 | sort -n | tail -1)
     first=$(( ${last:-5399} + 1 ))
     echo "$first-$(( first + 4 ))" > "$OUT/cdc-server-ids"
   fi
@@ -167,7 +168,7 @@ prepare_target() {
   pg -At -c "SELECT format('DROP TABLE IF EXISTS %I CASCADE;', registered_table_name) FROM x_registered_table" | pg > /dev/null
   pg < sql/prepare_target.sql
   python3 -I scripts/gen_datatables_ddl.py --database "$DB" --out "$OUT/datatables.sql" > /dev/null
-  grep '^DROP TABLE' "$OUT/datatables.sql" | pg > /dev/null
+  { grep '^DROP TABLE' "$OUT/datatables.sql" || true; } | pg > /dev/null   # none when there are no datatables
   pg_app < "$OUT/datatables.sql"
 }
 

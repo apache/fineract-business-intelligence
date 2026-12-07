@@ -65,6 +65,12 @@ class Db:
     def text(self, expr):
         return f"CAST({expr} AS CHAR)" if self.engine == "mariadb" else f"CAST({expr} AS TEXT)"
 
+    def label(self, expr):
+        """A text value written as is, with NULL kept apart from the text 'NULL': 'v:<value>' or 'null'."""
+        if self.engine == "mariadb":
+            return f"COALESCE(CONCAT('v:', CAST({expr} AS CHAR)), 'null')"
+        return f"COALESCE('v:' || CAST({expr} AS TEXT), 'null')"
+
     def query(self, sql):
         """Run SQL in a UTC session, return rows as lists of strings (NULL becomes 'null')."""
         sql = ("SET time_zone = '+00:00';\n" if self.engine == "mariadb" else "SET TIME ZONE 'UTC';\n") + sql
@@ -167,18 +173,19 @@ def content_sums(db, schema, tables):
 
 def write_tenant_store(db, out):
     """The tenant store settings that matter after a move (no host, user or password: those differ on purpose)."""
-    tenants = db.query("SELECT identifier, name, timezone_id, " + db.text("country_id") + ", " + db.text("joined_date")
-                       + " FROM tenants ORDER BY identifier;")
+    # Text the files hold as is goes through label(), so a NULL and the text 'NULL' don't look the same.
+    tenants = db.query("SELECT " + ", ".join(db.label(c) for c in ["identifier", "name", "timezone_id"]) + ", "
+                       + db.text("country_id") + ", " + db.text("joined_date") + " FROM tenants ORDER BY identifier;")
     write_tsv(out / "tenants.tsv", ["identifier", "name", "timezone_id", "country_id", "joined_date"], tenants)
     pool = ["auto_update", "pool_initial_size", "pool_validation_interval", "pool_remove_abandoned",
             "pool_remove_abandoned_timeout", "pool_log_abandoned", "pool_abandon_when_percentage_full",
             "pool_test_on_borrow", "pool_max_active", "pool_min_idle", "pool_max_idle", "pool_suspect_timeout",
             "pool_time_between_eviction_runs_millis", "pool_min_evictable_idle_time_millis"]
-    conns = db.query("SELECT t.identifier, " + ", ".join(db.text(f"c.{p}") for p in pool)
+    conns = db.query("SELECT " + db.label("t.identifier") + ", " + ", ".join(db.text(f"c.{p}") for p in pool)
                      + " FROM tenants t JOIN tenant_server_connections c ON c.id = t.oltp_id ORDER BY t.identifier;")
     write_tsv(out / "tenant_connections.tsv", ["identifier"] + pool, conns)
-    oidc = db.query("SELECT tenant_id, provider_type, issuer_uri, client_id, " + db.text("enabled")
-                    + " FROM m_tenant_oidc_config ORDER BY tenant_id;")
+    oidc = db.query("SELECT tenant_id, " + ", ".join(db.label(c) for c in ["provider_type", "issuer_uri", "client_id"])
+                    + ", " + db.text("enabled") + " FROM m_tenant_oidc_config ORDER BY tenant_id;")
     write_tsv(out / "oidc.tsv", ["tenant_id", "provider_type", "issuer_uri", "client_id", "enabled"], oidc)
 
 

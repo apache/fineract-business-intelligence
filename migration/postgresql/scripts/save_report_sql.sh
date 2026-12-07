@@ -28,8 +28,9 @@ OUT=out/pg-report-sql-fixups.sql
 q() { pg -At -c "$1"; }
 
 # The DO blocks are quoted with $fixup$, which the SQL itself must not contain.
-if [ "$(q "SELECT count(*) FROM stretchy_report WHERE report_sql LIKE '%\$fixup\$%'")" != 0 ]; then
-  echo "FAILED: a report's SQL contains \$fixup\$" >&2; exit 1
+if [ "$(q "SELECT (SELECT count(*) FROM stretchy_report WHERE report_sql LIKE '%\$fixup\$%')
+             + (SELECT count(*) FROM stretchy_parameter WHERE parameter_sql LIKE '%\$fixup\$%')")" != 0 ]; then
+  echo "FAILED: a report's or report parameter's SQL contains \$fixup\$" >&2; exit 1
 fi
 # A fresh install has no clients; after a copy it has MariaDB's rows, and MySQL SQL would be saved.
 if [ "$(q 'SELECT count(*) FROM m_client')" != 0 ]; then

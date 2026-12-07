@@ -28,7 +28,8 @@ the mark ("plan"):
   m_trial_balance             no key; only inserted, one batch per new date: rows with created_date on or
                               after the last one at the mark (or none) are deleted on PostgreSQL and copied
   BATCH_JOB_EXECUTION_PARAMS  no key; written once per job execution: the same, by JOB_EXECUTION_ID
-  any other                   copied again in full (c_external_service_properties: a few settings rows)
+  any other                   copied again in full (small settings tables such as
+                              c_external_service_properties, and two with only a unique key)
 
 The cutover then checks that each table has the same number of rows on both sides (a row deleted on
 MariaDB since the mark would not be caught otherwise) and copies the table again in full if not.

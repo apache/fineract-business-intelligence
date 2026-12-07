@@ -265,11 +265,11 @@ The sync can't follow every table. They are copied at the start, and at cutover 
 | `m_command` (MariaDB) | its MariaDB `UUID` column is unknown to SeaTunnel's CDC source | rows with a new id, or a timestamp after the start (less 5 minutes), are upserted |
 | `m_trial_balance` | no key | rows from the last `created_date` at the start |
 | `BATCH_JOB_EXECUTION_PARAMS` | no key | rows from the last `JOB_EXECUTION_ID` at the start |
-| `c_external_service_properties` | no key | copied again in full (a few rows) |
+| `c_external_service_properties`, `m_deposit_product_interest_rate_chart`, `m_template_m_templatemappers` | no primary key | copied again in full (a few settings rows) |
 
 If one of them then has a different row count on the two sides (a row deleted on the source during the sync),
-it is copied again in full. Two tables without a primary key but with a unique key on both sides are synced by
-that key.
+it is copied again in full. Tables with only a unique key are not synced by that key: SeaTunnel then needs
+`exactly_once = true`, and with it a test sync here lost rows written during the sync.
 
 The CDC account (`CDC_USER`, created by `cdc_start.sh`) gets `RELOAD, SHOW DATABASES, REPLICATION SLAVE,
 REPLICATION CLIENT` and `SELECT` on the Fineract and heartbeat databases only.
