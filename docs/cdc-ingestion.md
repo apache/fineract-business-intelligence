@@ -575,11 +575,11 @@ The **control plane** is the part that decides and manages. It does not move dat
 | `fbi_connector_reconciler` | every 2 min | Makes Debezium match the registry: create, update, pause, delete connectors, restart failed ones, drop stale slots |
 | `fbi_python_ingestion` | hourly | Runs the Python extractor for Python-owned tables, then signals "new raw data" |
 | `fbi_dbt_build` | on that signal, or every 15 min | `dbt build`, one run at a time |
-| `fbi_freshness_monitor` | every 5 min | Fails (so it can alert) if an owned source has not updated within the limit |
+| `fbi_freshness_monitor` | every 5 min | Evaluates alert conditions, dispatches opt-in webhooks, then fails if an owned source has not updated within `FBI_FRESHNESS_SLO_SECONDS` |
 | `fbi_ingestion_feature_flag` | manual | The engine-switch workflow |
 | `fbi_source_onboarding` | manual | Register, validate and activate a new source |
 | `fbi_source_reconciliation` | daily | Checksum sources against the warehouse |
-| `fbi_python_delete_reconcile`, `fbi_maintenance`, `fbi_dbt_full_refresh_presentations` | daily / weekly | Detect deletes, purge old bookkeeping, refresh marts |
+| `fbi_python_delete_reconcile`, `fbi_maintenance`, `fbi_dbt_full_refresh_presentations` | daily / weekly | Detect deletes, purge old bookkeeping and alert history, refresh marts |
 
 **Start it** (about 1.5 GB of RAM; these settings keep it small and point its tools at the demo database):
 
@@ -730,7 +730,7 @@ docker compose --profile cdc exec sink bash -c "exec 3<>/dev/tcp/127.0.0.1/9404;
 - Sink counters: `fenced_retries_total` rises briefly during a switch (normal). `db_errors_total` rising means the warehouse is unreachable.
 - The checksum comparison (section 6.5) is the strongest proof.
 
-The sink serves `/metrics` (plain text) and `/health` on port 9404 inside its container. Core alert detection and transactional outbox delivery live in `controlplane/alerts.py` backed by `meta.alert_state`, `meta.alert_outbox`, and `meta.purge_alert_history()` (scheduler/Airflow wiring for outbox flushing and retention runs is deferred to a follow-up). Health can also be inspected directly with the commands above and the SQL views.
+The sink serves `/metrics` (plain text) and `/health` on port 9404 inside its container. When `FBI_ALERT_WEBHOOK_URL` is configured, alert evaluation and webhook delivery run every 5 minutes in `fbi_freshness_monitor` before the freshness failure check, backed by `controlplane/alerts.py`, `meta.alert_state`, and `meta.alert_outbox` (using the `FBI_ALERT_*` variables forwarded to Airflow in `compose.yaml`). When `FBI_ALERT_WEBHOOK_URL` is empty, scheduled alert evaluation and delivery are skipped while the freshness check continues to run. Daily alert history cleanup (`meta.purge_alert_history()`) runs in `fbi_maintenance`, respecting `FBI_ALERT_RETENTION_DAYS`. Health can also be inspected directly with the commands above and the SQL views.
 
 **Daily checklist:** containers healthy, connector tasks `RUNNING`, slots active, lag near 0, seconds-since-last-write small for active sources, dead letters 0, last `dbt build` ended with `ERROR=0`, daily `reconcile-source` passed.
 
@@ -985,6 +985,6 @@ docker exec fineract-bi-fineract-db psql -U root -d postgres -c "DROP DATABASE f
 - The sink's delivery paths are tested twice: with a mock Kafka consumer (rebalance, outage, holds, offset gaps) and with Testcontainers against a real Kafka broker and a real PostgreSQL (`SinkKafkaPostgresTest`: exactly-once application, restart from warehouse offsets, a second sink joining the group, a poison event, a paused table and a stale epoch). The container tests are skipped when Docker is not available, and CI fails if they were skipped.
 - With PII exclusion on, both engines leave `date_of_birth` alone instead of overwriting it, so values loaded earlier stay until an administrator runs `SELECT meta.scrub_pii()`. `age_band` is then `Not collected`; set `FBI_EXCLUDE_PII=false` if age bands are needed, accepting that the date of birth then passes through Kafka, the dead-letter topic and `raw`.
 - `client_hash` is an HMAC whose key is generated inside the warehouse (`meta.pii_hash_key`). Only the control-plane group can read the key, so it never appears in SQL text, logs or dbt's `target/`, and dashboard users cannot reverse the hash. `meta.rotate_pii_hash_key()` (admin only) rotates it; run a full refresh afterwards.
-- Core alert evaluation and transactional webhook outbox (`controlplane/alerts.py`, `meta.alert_state`, `meta.alert_outbox`) are implemented; Airflow scheduling and CLI orchestration wiring remain a follow-up, and no metrics server is bundled.
+- Alert evaluation, opt-in webhook delivery (`fbi_freshness_monitor`), and daily alert history retention (`fbi_maintenance`) are scheduled via Airflow (`controlplane/alerts.py`, `meta.alert_state`, `meta.alert_outbox`); no standalone metrics server or CLI alert subcommand is bundled.
 - Dead-letter inspection (`dlt-list`) and replay (`dlt-replay`) are supported with rollback-based warehouse preflight, partition-aware offset filtering, and durable PostgreSQL deduplication in `meta.replay_ledger`.
 - CDC supports PostgreSQL sources only. MySQL and MariaDB Fineract sources are out of scope (the Python engine works with any PostgreSQL).

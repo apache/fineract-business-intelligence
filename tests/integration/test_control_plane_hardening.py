@@ -28,7 +28,7 @@ from urllib.error import HTTPError
 import pg8000.dbapi
 import pytest
 
-from controlplane import alerts
+from controlplane import alerts, tasks
 from controlplane.alerts import (
     AlertConfig,
     detect_dead_letter_spikes,
@@ -1601,3 +1601,48 @@ def test_alert_outbox_stale_worker_fenced_after_other_worker_commits_sent(conn, 
     finally:
         w_a.close()
         w_b.close()
+
+
+def test_alert_tasks_orchestrate_dispatch_and_maintenance_purge(conn, source, alert_sandbox, monkeypatch):
+    assign(conn, source, "m_loan")
+    monkeypatch.setattr(tasks, "_wh", lambda: connect(_cfg()))
+    monkeypatch.setenv("FBI_ALERT_WEBHOOK_URL", "https://hooks.example.test/alert")
+    monkeypatch.setenv("FBI_ALERT_RETENTION_DAYS", "0")
+
+    def fake_open(req, timeout=None):
+        resp = MagicMock()
+        resp.status = 200
+        resp.__enter__ = lambda s: s
+        resp.__exit__ = lambda s, *a: False
+        return resp
+
+    monkeypatch.setattr(alerts._WEBHOOK_OPENER, "open", fake_open)
+
+    res_fire = tasks.evaluate_and_dispatch_alerts()
+    assert res_fire["evaluation"]["new_firing"] >= 1
+    assert res_fire["outbox"]["dispatched"] >= 1
+
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO meta.ingestion_progress (source_id, table_name, target, writer_id, engine, last_applied_at) "
+            "VALUES (%s, 'm_loan', 'prod', 'it-writer', 'KAFKA', NOW())",
+            (source,),
+        )
+        conn.commit()
+
+        res_resolve = tasks.evaluate_and_dispatch_alerts()
+        assert res_resolve["evaluation"]["resolved"] >= 1
+        assert res_resolve["outbox"]["dispatched"] >= 1
+
+        cur.execute("UPDATE meta.alert_outbox SET sent_at = NOW() - INTERVAL '1 hour' WHERE status = 'SENT'")
+        cur.execute("UPDATE meta.alert_state SET resolved_at = NOW() - INTERVAL '1 hour' WHERE status = 'RESOLVED'")
+        conn.commit()
+
+        maint = tasks.maintenance()
+        assert maint["alert_history"]["purged_outbox_rows"] >= 2
+        assert maint["alert_history"]["purged_state_rows"] >= 1
+        assert "replay_ledger_rows" in maint
+    finally:
+        cur.execute("DELETE FROM meta.ingestion_progress WHERE source_id = %s", (source,))
+        conn.commit()

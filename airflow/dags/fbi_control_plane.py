@@ -64,6 +64,12 @@ def fbi_connector_reconciler():
 )
 def fbi_freshness_monitor():
     @task
+    def evaluate_and_dispatch_alerts() -> dict:
+        from controlplane.tasks import evaluate_and_dispatch_alerts as run_alerts
+
+        return run_alerts()
+
+    @task
     def check_freshness() -> int:
         from controlplane.tasks import freshness_breaches
 
@@ -72,7 +78,7 @@ def fbi_freshness_monitor():
             raise RuntimeError(f"{len(breaches)} owned (source, table) pairs breach the freshness SLO: {breaches[:10]}")
         return 0
 
-    check_freshness()
+    evaluate_and_dispatch_alerts() >> check_freshness()
 
 
 @dag(
