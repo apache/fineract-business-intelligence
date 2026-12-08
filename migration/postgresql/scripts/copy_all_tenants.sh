@@ -42,6 +42,8 @@ databases=$(src "$TENANT_STORE" -e "SELECT c.schema_name FROM tenants t JOIN ten
 for db in $databases; do
   out=out; [ "$db" = fineract_default ] || out=out/$db
   echo "== tenant database $db"
+  # Again for each tenant, right before its copy: a node started meanwhile would change it.
+  DB=$db fineract_on_mariadb_stopped
   $S --server source --database "$db" --out "$out/before" > /dev/null
   if DB=$db ./scripts/copy_with_seatunnel.sh | sed 's/^/   /' \
      && $S --server target --database "$db" --out "$out/after" > /dev/null \

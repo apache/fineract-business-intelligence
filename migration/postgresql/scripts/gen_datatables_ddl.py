@@ -112,7 +112,7 @@ def main():
     out = ROOT / a.out
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(ddl) + "\n")
-    print(f"wrote {out.relative_to(ROOT)}: {len(tables)} datatables")
+    print(f"wrote {a.out}: {len(tables)} datatables")
 
 
 if __name__ == "__main__":

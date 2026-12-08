@@ -35,7 +35,9 @@ for example SOURCE_CLIENT="docker run --rm -i --network host -e MYSQL_PWD mariad
 is passed in MYSQL_PWD or PGPASSWORD, never on the command line.
 """
 
+import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -155,3 +157,28 @@ def jdbc_source(database: str, params: str = "") -> str:
 def jdbc_target(database: str, params: str = "") -> str:
     host, port = setting("TARGET_HOST", "127.0.0.1"), setting("TARGET_PORT", "5432")
     return _url(f"jdbc:postgresql://{host}:{port}/{database}", params, "TARGET_JDBC_PARAMS")
+
+
+def hocon(value: str) -> str:
+    """A value as a quoted string in a SeaTunnel job file (HOCON reads JSON strings), so a password with a quote,
+    a backslash or a dollar sign stays as it is."""
+    return json.dumps(value)
+
+
+def job_secret(name: str) -> str:
+    """A password for a SeaTunnel job. SeaTunnel replaces placeholders such as ${table_name} in every setting of a
+    sink, the password included, and has no way to escape them: such a password would fail to log in."""
+    value = setting(name)
+    if re.search(r"\$\{\w+\}", value):
+        sys.exit(f"FAILED: {name} contains ${{...}}, which SeaTunnel replaces in its job settings (for example "
+                 f"${{table_name}}): use a password without it for the migration.")
+    return value
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write a file only its owner can read: the generated SeaTunnel jobs hold the database passwords."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # an existing file keeps its mode otherwise
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)

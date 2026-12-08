@@ -90,10 +90,10 @@ def main():
     def source(name, ts):
         return f"""  Jdbc {{
     plugin_output = "{name}"
-    url = "{dbconn.jdbc_target(a.source)}"
+    url = {dbconn.hocon(dbconn.jdbc_target(a.source))}
     driver = "org.postgresql.Driver"
-    username = "{dbconn.setting('TARGET_USER', 'postgres')}"
-    password = "{dbconn.setting('TARGET_PASSWORD')}"
+    username = {dbconn.hocon(dbconn.setting('TARGET_USER', 'postgres'))}
+    password = {dbconn.hocon(dbconn.job_secret('TARGET_PASSWORD'))}
     table_list = [
 {",".join(chr(10) + entry(t) for t in ts).lstrip(chr(10))}
     ]
@@ -104,10 +104,10 @@ def main():
         return f"""  Jdbc {{
     plugin_input = "{name}"
     # Same driver as the forward copy. Foreign keys are off for this session while tables load in any order.
-    url = "{dbconn.jdbc_source(a.target, ROLLBACK_SINK_PARAMS)}"
+    url = {dbconn.hocon(dbconn.jdbc_source(a.target, ROLLBACK_SINK_PARAMS))}
     driver = "com.mysql.cj.jdbc.Driver"
-    username = "{dbconn.setting('SOURCE_USER', 'root')}"
-    password = "{dbconn.setting('SOURCE_PASSWORD')}"
+    username = {dbconn.hocon(dbconn.setting('SOURCE_USER', 'root'))}
+    password = {dbconn.hocon(dbconn.job_secret('SOURCE_PASSWORD'))}
     generate_sink_sql = true
     database = "{a.target}"
     table = "${{table_name}}"
@@ -144,9 +144,8 @@ sink {{
 {sink("pg")}{sink("batch_renamed") if upper else ""}}}
 """
     out = ROOT / a.out
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(conf)
-    print(f"wrote {out.relative_to(ROOT)}: {len(copied)} tables ({len(upper)} with upper-case names on MariaDB), "
+    dbconn.write_private(out, conf)
+    print(f"wrote {a.out}: {len(copied)} tables ({len(upper)} with upper-case names on MariaDB), "
           f"{len(tables) - len(copied)} empty")
 
 

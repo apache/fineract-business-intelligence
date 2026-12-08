@@ -90,6 +90,23 @@ def compare_keyed(name, src, dst, key_cols):
     return not problems
 
 
+def check_foreign_keys(dst_file, src_file):
+    """Every row on the target has its parent (the copy loads without foreign-key checks). Not compared with the
+    source: the engines name constraints differently."""
+    rows = read(dst_file, skip_not_copied=False)
+    bad = [r for r in rows if r[4] != "0"]
+    say(f"{'OK  ' if not bad else 'FAIL'} foreign keys on the target, rows without their parent row: "
+        f"{len(rows)} checked, {len(bad)} with missing parents")
+    src_rows = read(src_file, skip_not_copied=False) if src_file.exists() else []
+    src_bad = {(r[1], r[2]) for r in src_rows if r[4] != "0"}
+    for name, table, columns, parent, n in bad[:25]:
+        note = " (also on the source)" if (table, columns) in src_bad else ""
+        say(f"       {table} ({columns}) -> {parent}: {n} rows, foreign key {name}{note}")
+    if len(bad) > 25:
+        say(f"       ... and {len(bad) - 25} more")
+    return not bad
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("source")
@@ -100,11 +117,12 @@ def main():
 
     ok = True
     # name, file, number of key columns, skip the tables that aren't copied
-    checks = [("row counts per table", "row_counts.tsv", 1, True),
-              ("sum of every decimal column", "decimal_sums.tsv", 2, True),
-              ("every date/time column (count, sum in UTC)", "date_sums.tsv", 2, True),
-              ("every TIME column (count, sum)", "time_sums.tsv", 2, True),
-              ("every other column (count, sum or checksum by id)", "content_sums.tsv", 2, True),
+    checks = [("same Fineract release (latest Liquibase changelog per folder)", "schema_version.tsv", 1, False),
+              ("row counts per table", "row_counts.tsv", 1, True),
+              ("every decimal column (sum, sum weighted by id)", "decimal_sums.tsv", 2, True),
+              ("every date/time column (count, sum in UTC, sum weighted by id)", "date_sums.tsv", 2, True),
+              ("every TIME column (count, sum, sum weighted by id)", "time_sums.tsv", 2, True),
+              ("every other column (count, checksum of id and value)", "content_sums.tsv", 2, True),
               ("trial balance per GL account", "trial_balance.tsv", 2, False),
               ("loan balances", "loans.tsv", 1, False),
               ("savings balances", "savings.tsv", 1, False),
@@ -120,6 +138,9 @@ def main():
                 continue
             ok &= compare_keyed(name, read(src / file, skip), read(dst / file, skip), keys)
             ran.append(file)
+    if (dst / "foreign_keys.tsv").exists():
+        ok &= check_foreign_keys(dst / "foreign_keys.tsv", src / "foreign_keys.tsv")
+        ran.append("foreign_keys.tsv")
     say("RESULT: " + ("everything matches" if ok else "DIFFERENCES FOUND"))
     if a.report:
         write_report(ROOT / a.report, src, dst, ran, ok)

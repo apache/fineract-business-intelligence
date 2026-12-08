@@ -1,0 +1,277 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for migration/postgresql/scripts: job generators, reconciliation, checks. No database needed."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+MIGRATION = Path(__file__).resolve().parents[3] / "migration" / "postgresql"
+SCRIPTS = MIGRATION / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import check_foreign_keys  # noqa: E402
+import dbconn  # noqa: E402
+import gen_seatunnel_job  # noqa: E402
+import same_release  # noqa: E402
+import snapshot  # noqa: E402
+
+PASSWORDS = {"SOURCE_PASSWORD": 'so"ur\\ce$pw{x}', "TARGET_PASSWORD": "ta'rg\"et\\$x{y}#%41&a=b"}
+
+
+@pytest.fixture(autouse=True)
+def settings(monkeypatch):
+    """Fixed settings, whatever a local .env says."""
+    for name, value in {**PASSWORDS, "SOURCE_USER": "root", "TARGET_USER": "postgres", "SOURCE_HOST": "db1",
+                        "SOURCE_PORT": "3306", "TARGET_HOST": "db2", "TARGET_PORT": "5432",
+                        "SOURCE_JDBC_PARAMS": "-", "TARGET_JDBC_PARAMS": "-"}.items():
+        monkeypatch.setenv(name, value)
+
+
+class FakeDb:
+    """Answers the generator's catalog queries from a small table list: table -> [(column, type)]."""
+
+    def __init__(self, engine: str, tables: dict[str, list[tuple[str, str]]], empty: set[str] = frozenset()):
+        self.engine, self.tables, self.empty = engine, tables, empty
+
+    def rows(self, sql: str, raw: bool = False) -> list[list[str]]:
+        if "information_schema.views" in sql or "data_type = 'oid'" in sql:
+            return []
+        if "EXISTS(SELECT 1" in sql:
+            return [[t, "0" if t in self.empty else "1"] for t in self.tables]
+        if "column_name, data_type" in sql:
+            return [[t, c, dt] for t, cols in self.tables.items() for c, dt in cols]
+        if "information_schema.tables" in sql:
+            return [[t] for t in self.tables]
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+
+TABLES = {
+    "m_command": [("id", "bigint"), ("command_id", "uuid"), ("created_at", "datetime")],
+    "m_trial_balance": [("office_id", "bigint"), ("created_date", "date"), ("closing_balance", "decimal")],
+    "c_external_service_properties": [("name", "varchar"), ("value", "varchar")],
+}
+
+
+def generate(monkeypatch, tmp_path, *args, empty=frozenset()):
+    monkeypatch.setattr(dbconn, "source", lambda database: FakeDb("mariadb", TABLES, set(empty)))
+    monkeypatch.setattr(dbconn, "target", lambda database, app=False: FakeDb("postgres", TABLES))
+    out = tmp_path / "job.conf"
+    monkeypatch.setattr(sys, "argv", ["gen_seatunnel_job.py", "--out", str(out), "--out-dir", str(tmp_path), *args])
+    gen_seatunnel_job.main()
+    return out
+
+
+def setting_values(conf: str, key: str) -> list[str]:
+    """The values of `key = "..."` lines, read as the JSON strings they are written as."""
+    prefix = f"{key} = "
+    return [json.loads(line.strip()[len(prefix):]) for line in conf.splitlines() if line.strip().startswith(prefix)]
+
+
+def test_passwords_with_quotes_backslashes_and_dollars_stay_as_they_are(monkeypatch, tmp_path):
+    conf = generate(monkeypatch, tmp_path).read_text()
+    assert setting_values(conf, "password") == [PASSWORDS["SOURCE_PASSWORD"], PASSWORDS["TARGET_PASSWORD"]]
+    assert setting_values(conf, "username") == ["root", "postgres"]
+
+
+def test_password_with_a_seatunnel_placeholder_is_refused(monkeypatch, tmp_path):
+    # SeaTunnel replaces ${table_name} in every sink setting, the password too: it would fail to log in.
+    monkeypatch.setenv("TARGET_PASSWORD", "pw${table_name}")
+    with pytest.raises(SystemExit, match="TARGET_PASSWORD contains"):
+        generate(monkeypatch, tmp_path)
+
+
+def test_job_file_is_readable_by_its_owner_only(monkeypatch, tmp_path):
+    out = generate(monkeypatch, tmp_path)
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+
+
+def test_uuid_columns_are_read_as_text(monkeypatch, tmp_path):
+    conf = generate(monkeypatch, tmp_path).read_text()
+    assert "CAST(`command_id` AS CHAR(36)) AS `command_id`" in conf
+
+
+def test_follow_up_upserts_and_appends_in_separate_jobs(monkeypatch, tmp_path):
+    where = tmp_path / "where.json"
+    where.write_text(json.dumps({
+        "m_command": {"where": "`id` > 10", "upsert": True},
+        "m_trial_balance": {"where": "`created_date` >= '2026-12-01'", "upsert": False},
+        "c_external_service_properties": {"where": None, "upsert": False},
+    }))
+    upsert = generate(monkeypatch, tmp_path, "--where", str(where), "--mode", "upsert").read_text()
+    assert "enable_upsert = true" in upsert
+    assert "m_command" in upsert and "m_trial_balance" not in upsert and "c_external_service" not in upsert
+
+    append = generate(monkeypatch, tmp_path, "--where", str(where), "--mode", "append").read_text()
+    assert "enable_upsert = false" in append
+    assert "m_command" not in append and "m_trial_balance" in append and "c_external_service_properties" in append
+    assert "WHERE `created_date` >= '2026-12-01'" in append
+
+
+def test_no_job_file_when_every_table_is_empty(monkeypatch, tmp_path):
+    (tmp_path / "job.conf").write_text("an old job")
+    out = generate(monkeypatch, tmp_path, empty=set(TABLES))
+    assert not out.exists()
+
+
+def test_cdc_replica_ids_are_one_block_per_tenant_and_kept(tmp_path):
+    shutil.copy(SCRIPTS / "lib.sh", tmp_path / "lib.sh")
+    script = """set -euo pipefail
+. ./lib.sh
+echo "$(DB=fineract_default; OUT=out; cdc_server_ids)"
+echo "$(OUT=out/t2; mkdir -p $OUT; cdc_server_ids)"
+echo "$(OUT=out/t3; mkdir -p $OUT; cdc_server_ids)"
+echo "$(OUT=out/t2; cdc_server_ids)"
+echo "$(CDC_SERVER_IDS=7000-7004; cdc_server_ids)"
+"""
+    r = subprocess.run(["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert r.stdout.split() == ["5400-5404", "5405-5409", "5410-5414", "5405-5409", "7000-7004"]
+
+
+class FakeSnapshotDb:
+    """What snapshot.content_sums needs, recording the statements it runs."""
+
+    def __init__(self, engine, columns):
+        self.engine, self.columns, self.statements = engine, columns, []
+        self.conn = type("Conn", (), {"quote": None})()
+
+    def quote(self, name):
+        return f"`{name}`" if self.engine == "mariadb" else f'"{name}"'
+
+    def text(self, expr):
+        return f"CAST({expr} AS CHAR)" if self.engine == "mariadb" else f"CAST({expr} AS TEXT)"
+
+    def query(self, sql):
+        if "information_schema.columns" in sql:
+            return self.columns
+        self.statements += [s for s in sql.split("\n") if s]
+        return [["1"] * 20 for s in sql.split("\n") if s]
+
+
+@pytest.mark.parametrize("engine, expected", [
+    ("mariadb", "MD5(CONCAT(`id`, '|', CAST(`client_id` AS CHAR)))"),
+    ("postgres", "md5(\"id\"::text || '|' || \"client_id\"::text)"),
+])
+def test_integer_columns_are_hashed_with_the_row_id(engine, expected):
+    db = FakeSnapshotDb(engine, [["m_loan", "id", "bigint"], ["m_loan", "client_id", "bigint"]])
+    snapshot.content_sums(db, "'public'", {"m_loan"})
+    assert any(expected in s for s in db.statements), db.statements
+
+
+def test_boolean_columns_are_hashed_as_0_or_1():
+    db = FakeSnapshotDb("postgres", [["m_loan", "id", "bigint"], ["m_loan", "is_npa", "boolean"]])
+    snapshot.content_sums(db, "'public'", {"m_loan"})
+    assert any("\"is_npa\"::int::text" in s for s in db.statements)
+
+
+def test_tables_without_id_keep_the_plain_sum():
+    db = FakeSnapshotDb("mariadb", [["m_trial_balance", "office_id", "bigint"]])
+    snapshot.content_sums(db, "DATABASE()", {"m_trial_balance"})
+    assert any("SUM(`office_id`)" in s for s in db.statements)
+
+
+def test_snapshot_label_keeps_null_apart_from_the_text_null():
+    db = snapshot.Db("source", "fineract_tenants")
+    assert db.label("name") == "COALESCE(CONCAT('v:', CAST(name AS CHAR)), 'null')"
+    db = snapshot.Db("target", "fineract_tenants")
+    assert db.label("name") == "COALESCE('v:' || CAST(name AS TEXT), 'null')"
+
+
+def test_orphan_count_skips_keys_with_a_null_and_matches_every_column():
+    sql = check_foreign_keys.orphan_count_sql(lambda n: f'"{n}"', "m_loan", "m_client", "client_id,office_id",
+                                              "id,office_id")
+    assert sql == ('SELECT COUNT(*) FROM "m_loan" c WHERE c."client_id" IS NOT NULL AND c."office_id" IS NOT NULL '
+                   'AND NOT EXISTS (SELECT 1 FROM "m_client" p WHERE p."id" = c."client_id" '
+                   'AND p."office_id" = c."office_id");')
+
+
+class FakeChangelogDb:
+    engine, server, database = "postgres", "target", "fineract_default"
+
+    def __init__(self, files):
+        self.files = files
+
+    def quote(self, name):
+        return f'"{name}"'
+
+    def rows(self, sql):
+        if "information_schema.tables" in sql:
+            return [["databasechangelog"]]
+        return [[f] for f in self.files]
+
+
+def test_release_is_the_latest_changelog_per_folder():
+    db = FakeChangelogDb(["db/changelog/tenant/parts/0042_a.xml", "classpath:/db/changelog/tenant/parts/0269_b.xml",
+                          "db/changelog/tenant/module/loan/parts/1035_c.xml",
+                          "db/changelog/tenant/module/loan/parts/1001_d.xml"])
+    assert same_release.schema_version(db) == [["tenant/module/loan/parts", "1035_c.xml"],
+                                               ["tenant/parts", "0269_b.xml"]]
+
+
+# --- compare.py on hand-made snapshots -----------------------------------------------------------------------------
+
+def write_snapshot(folder: Path, **files: list[list[str]]):
+    headers = {"row_counts": ["table", "rows"], "content_sums": ["table", "column", "non_null", "checksum"],
+               "tenants": ["identifier", "name", "timezone_id", "country_id", "joined_date"],
+               "foreign_keys": ["constraint", "table", "columns", "parent_table", "rows_without_parent"],
+               "schema_version": ["changelog_folder", "latest_file"]}
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, rows in files.items():
+        (folder / f"{name}.tsv").write_text("\n".join("\t".join(r) for r in [headers[name], *rows]) + "\n")
+
+
+def compare(src: Path, dst: Path) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-I", str(SCRIPTS / "compare.py"), str(src), str(dst)],
+                          capture_output=True, text=True)
+
+
+GOOD = {"row_counts": [["m_loan", "2"]], "content_sums": [["m_loan", "client_id", "2", "123456"]],
+        "foreign_keys": [["fk_loan_client", "m_loan", "client_id", "m_client", "0"]],
+        "schema_version": [["tenant/parts", "0269_b.xml"]]}
+
+
+def test_compare_passes_on_identical_snapshots(tmp_path):
+    write_snapshot(tmp_path / "a", **GOOD)
+    write_snapshot(tmp_path / "b", **GOOD)
+    r = compare(tmp_path / "a", tmp_path / "b")
+    assert r.returncode == 0, r.stdout
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"content_sums": [["m_loan", "client_id", "2", "654321"]]}, "every other column"),
+    ({"foreign_keys": [["fk_loan_client", "m_loan", "client_id", "m_client", "3"]]}, "foreign keys on the target"),
+    ({"schema_version": [["tenant/parts", "0296_c.xml"]]}, "same Fineract release"),
+    ({"row_counts": [["m_loan", "1"]]}, "row counts"),
+])
+def test_compare_fails_on_each_kind_of_difference(tmp_path, change, message):
+    write_snapshot(tmp_path / "a", **GOOD)
+    write_snapshot(tmp_path / "b", **{**GOOD, **change})
+    r = compare(tmp_path / "a", tmp_path / "b")
+    assert r.returncode == 1
+    assert any(line.startswith("FAIL") and message in line for line in r.stdout.splitlines()), r.stdout
+
+
+def test_compare_tells_null_from_the_text_null(tmp_path):
+    write_snapshot(tmp_path / "a", tenants=[["v:default", "null", "v:UTC", "1", "2020-01-01"]])
+    write_snapshot(tmp_path / "b", tenants=[["v:default", "v:NULL", "v:UTC", "1", "2020-01-01"]])
+    assert compare(tmp_path / "a", tmp_path / "b").returncode == 1

@@ -73,6 +73,8 @@ def main():
     p.add_argument("--tables", help="file with the tables to copy, one per line (default: all)")
     p.add_argument("--where", help="JSON file: table -> {where: SQL condition or null, upsert: bool} "
                                    "(the CDC cutover's follow-up copy, see cdc_followup.py)")
+    p.add_argument("--mode", choices=["append", "upsert"], default="append",
+                   help="with --where: only the tables with that upsert flag (the follow-up runs one job of each)")
     a = p.parse_args()
     src, dst = dbconn.source(a.database), dbconn.target(a.database)
 
@@ -83,6 +85,12 @@ def main():
     if a.tables:
         wanted = set((ROOT / a.tables).read_text().split())
         candidates = [t for t in candidates if t in wanted]
+    where = json.loads((ROOT / a.where).read_text()) if a.where else {}
+    upsert = a.mode == "upsert"
+    if a.where:
+        # SeaTunnel's enable_upsert is one flag for the whole job: tables upserted by key and tables appended to
+        # (rows deleted on PostgreSQL first) go in separate jobs.
+        candidates = [t for t in candidates if bool((where.get(t) or {}).get("upsert")) == upsert]
 
     pg_tables = {r[0] for r in dst.rows("SELECT table_name FROM information_schema.tables "
                                         "WHERE table_schema = 'public' AND table_type = 'BASE TABLE';")}
@@ -109,12 +117,6 @@ def main():
                              "WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position;"):
         by_table.setdefault(t, []).append((c, dt))
 
-    where = json.loads((ROOT / a.where).read_text()) if a.where else {}
-    # One flag for the whole job is enough: SeaTunnel's JDBC sink only upserts into tables with a primary key and
-    # inserts into tables without one (m_trial_balance, BATCH_JOB_EXECUTION_PARAMS), whose rows the follow-up
-    # deleted first. A table with a key that is copied again in full was truncated, so upserting there inserts.
-    upsert = any(w.get("upsert") for w in where.values())
-
     def entry(t):
         columns = by_table[t]
         cond = (where.get(t) or {}).get("where")
@@ -137,10 +139,10 @@ source {{
     plugin_output = "mariadb"
     # SeaTunnel's JDBC connector has no MariaDB dialect. Its MySQL dialect needs MySQL Connector/J
     # (it uses com.mysql.cj classes and a streaming fetch size the MariaDB driver rejects).
-    url = "{dbconn.jdbc_source(a.database)}"
+    url = {dbconn.hocon(dbconn.jdbc_source(a.database))}
     driver = "com.mysql.cj.jdbc.Driver"
-    username = "{dbconn.setting('SOURCE_USER', 'root')}"
-    password = "{dbconn.setting('SOURCE_PASSWORD')}"
+    username = {dbconn.hocon(dbconn.setting('SOURCE_USER', 'root'))}
+    password = {dbconn.hocon(dbconn.job_secret('SOURCE_PASSWORD'))}
     table_list = [
 {table_list}
     ]
@@ -171,10 +173,10 @@ sink {{
     # stringtype=unspecified lets PostgreSQL cast text values into json/jsonb and other typed columns.
     # session_replication_role=replica skips foreign-key triggers while tables load in any order
     # (needs a superuser, or rds_superuser on Amazon RDS).
-    url = "{dbconn.jdbc_target(a.database, SINK_PARAMS)}"
+    url = {dbconn.hocon(dbconn.jdbc_target(a.database, SINK_PARAMS))}
     driver = "org.postgresql.Driver"
-    username = "{dbconn.setting('TARGET_USER', 'postgres')}"
-    password = "{dbconn.setting('TARGET_PASSWORD')}"
+    username = {dbconn.hocon(dbconn.setting('TARGET_USER', 'postgres'))}
+    password = {dbconn.hocon(dbconn.job_secret('TARGET_PASSWORD'))}
     generate_sink_sql = true
     database = "{a.database}"
     table = "public.${{table_name}}"
@@ -183,16 +185,20 @@ sink {{
     schema_save_mode = "ERROR_WHEN_SCHEMA_NOT_EXIST"
     # The target is emptied first (sql/prepare_target.sql, or the follow-up copy's deletes at CDC cutover).
     data_save_mode = "APPEND_DATA"
-    # Only the follow-up copy at CDC cutover upserts (rows that changed since they were copied), by primary key.
+    # Only the follow-up copy at CDC cutover upserts (rows that changed since they were copied), by primary key,
+    # in a job of its own (--mode upsert).
     enable_upsert = {"true" if upsert else "false"}
     batch_size = 5000
   }}
 }}
 """
     out = ROOT / a.out
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(conf)
-    print(f"wrote {out.relative_to(ROOT)}: {len(copied)} tables to copy, {len(candidates) - len(copied)} empty, "
+    if not copied:
+        out.unlink(missing_ok=True)
+        print(f"nothing to copy: {len(candidates)} tables, all empty on the source")
+        return
+    dbconn.write_private(out, conf)
+    print(f"wrote {a.out}: {len(copied)} tables to copy, {len(candidates) - len(copied)} empty, "
           f"never copied: {sorted(t for t in tables if t.lower() in SKIP)}")
 
 

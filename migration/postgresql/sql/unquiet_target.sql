@@ -17,6 +17,7 @@
 
 -- Run at go-live, after the go/no-go decision: turns back on the webhooks sql/quiet_target.sql turned off.
 
-UPDATE m_hook SET is_active = true WHERE id IN (SELECT id FROM migration.quiet_hooks);
+UPDATE m_hook SET is_active = true
+WHERE id IN (SELECT id FROM migration.quiet_hooks);
 SELECT count(*) AS webhooks_turned_on FROM migration.quiet_hooks;
 DROP SCHEMA migration CASCADE;

@@ -99,9 +99,9 @@ source {{
   MySQL-CDC {{
     plugin_output = "mariadb"
     # Same driver as the batch copy: SeaTunnel's MySQL connectors need MySQL Connector/J.
-    base-url = "{dbconn.jdbc_source(a.database)}"
-    username = "{dbconn.setting('CDC_USER', 'seatunnel_cdc')}"
-    password = "{dbconn.setting('CDC_PASSWORD')}"
+    base-url = {dbconn.hocon(dbconn.jdbc_source(a.database))}
+    username = {dbconn.hocon(dbconn.setting('CDC_USER', 'seatunnel_cdc'))}
+    password = {dbconn.hocon(dbconn.job_secret('CDC_PASSWORD'))}
     database-names = ["{a.database}", "cdc_heartbeat"]
     table-names = [
 {names}
@@ -132,10 +132,10 @@ transform {{
 sink {{
   Jdbc {{
     plugin_input = "renamed"
-    url = "{dbconn.jdbc_target(a.database, SINK_PARAMS)}"
+    url = {dbconn.hocon(dbconn.jdbc_target(a.database, SINK_PARAMS))}
     driver = "org.postgresql.Driver"
-    username = "{dbconn.setting('TARGET_USER', 'postgres')}"
-    password = "{dbconn.setting('TARGET_PASSWORD')}"
+    username = {dbconn.hocon(dbconn.setting('TARGET_USER', 'postgres'))}
+    password = {dbconn.hocon(dbconn.job_secret('TARGET_PASSWORD'))}
     generate_sink_sql = true
     database = "{a.database}"
     table = "public.${{table_name}}"
@@ -149,12 +149,11 @@ sink {{
 }}
 """
     out = ROOT / a.out
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(conf)
+    dbconn.write_private(out, conf)
     (ROOT / a.out_dir).mkdir(parents=True, exist_ok=True)
     (ROOT / a.out_dir / "cdc-recopy-tables.txt").write_text("".join(t + "\n" for t in recopy))
     (ROOT / a.out_dir / "cdc-must-be-empty.txt").write_text("".join(t + "\n" for t in empty))
-    print(f"wrote {out.relative_to(ROOT)}: {len(synced)} synced, copied at cutover: {recopy}, "
+    print(f"wrote {a.out}: {len(synced)} synced, copied at cutover: {recopy}, "
           f"must stay empty: {empty}")
 
 

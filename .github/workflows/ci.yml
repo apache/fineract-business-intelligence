@@ -128,7 +128,17 @@ jobs:
           sqlfluff lint dbt/models dbt/tests \
             --exclude-rules structure.column_order,structure.join_condition_order,references.qualification
 
-      - name: Unit tests - extractor, control plane, superset (no database)
+      - name: Lint - sqlfluff (PostgreSQL migration SQL)
+        run: sqlfluff lint migration/postgresql/sql
+
+      - name: Docker Compose check - PostgreSQL migration test setup
+        run: |
+          docker compose -f migration/postgresql/compose.yaml \
+            --env-file migration/postgresql/.env.example config -q
+          docker compose -f migration/postgresql/compose.yaml -f migration/postgresql/compose.develop.yaml \
+            --env-file migration/postgresql/.env.example config -q
+
+      - name: Unit tests - extractor, control plane, superset, migration scripts (no database)
         run: pytest tests/unit -v
 
       - name: dbt parse - validate all SQL models and refs (no DB connection)

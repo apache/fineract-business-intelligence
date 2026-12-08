@@ -23,6 +23,8 @@
 
 CREATE SCHEMA IF NOT EXISTS migration;
 CREATE TABLE IF NOT EXISTS migration.quiet_hooks (id bigint PRIMARY KEY);
-INSERT INTO migration.quiet_hooks SELECT id FROM m_hook WHERE is_active ON CONFLICT DO NOTHING;
-UPDATE m_hook SET is_active = false WHERE id IN (SELECT id FROM migration.quiet_hooks);
+INSERT INTO migration.quiet_hooks SELECT id FROM m_hook
+WHERE is_active ON CONFLICT DO NOTHING;
+UPDATE m_hook SET is_active = false
+WHERE id IN (SELECT id FROM migration.quiet_hooks);
 SELECT count(*) AS webhooks_turned_off FROM migration.quiet_hooks;

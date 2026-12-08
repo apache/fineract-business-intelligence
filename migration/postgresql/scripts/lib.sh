@@ -21,8 +21,10 @@
 # Settings from .env; a variable already set in the environment wins (as in dbconn.py), so one run can
 # override a setting, e.g. SOURCE_ENGINE=mysql SOURCE_PORT=3307 ./scripts/copy_all_tenants.sh
 preset=$(export -p)
-set -a; . ./.env; set +a
+if [ -f .env ]; then set -a; . ./.env; set +a; fi
 eval "$preset"
+# Generated jobs and logs hold passwords and customer data: only this account can read them.
+umask 077
 DB=${DB:-fineract_default}
 TENANT_STORE=${TENANT_STORE:-fineract_tenants}
 SEATUNNEL_HOME=${SEATUNNEL_HOME:-tools/apache-seatunnel-3.1.0}
@@ -60,17 +62,34 @@ step() { printf '%-46s' "$1"; }
 took() { echo "$(( $(date +%s) - $1 ))s"; }
 
 fineract_on_mariadb_stopped() {
-  # Any session on the Fineract databases (a Fineract node, a batch worker, a report tool) could still write.
+  # Any session on a Fineract database (a Fineract node, a batch worker, a report tool) could still write: on
+  # this tenant's database, the tenant store, or any other tenant's database (a node serves every tenant).
   # This connection, the CDC sync's account and the server's own threads are expected.
-  local others who="id <> CONNECTION_ID() AND user NOT IN ('${CDC_USER:-seatunnel_cdc}', 'system user', 'event_scheduler')
-    AND db IN ('$DB', '$TENANT_STORE')"
-  others=$(maria -e "SELECT COUNT(*) FROM information_schema.processlist WHERE $who")
+  local databases others who
+  databases=$( { echo "$DB"; echo "$TENANT_STORE"; src "$TENANT_STORE" -e "SELECT schema_name FROM tenant_server_connections"; } \
+    | sed "/^\$/d; s/'/''/g; s/.*/'&'/" | LC_ALL=C sort -u | paste -sd, -)
+  who="id <> CONNECTION_ID() AND user NOT IN ('${CDC_USER:-seatunnel_cdc}', 'system user', 'event_scheduler')
+    AND db IN ($databases)"
+  others=$(src -e "SELECT COUNT(*) FROM information_schema.processlist WHERE $who")
   if [ "$others" != 0 ]; then
-    echo "FAILED: $others other sessions are connected to $DB or $TENANT_STORE (a Fineract node, a batch worker or a tool): stop them first." >&2
-    maria -e "SELECT id, user, host, db, command, time FROM information_schema.processlist WHERE $who" >&2
+    echo "FAILED: $others other sessions are connected to the Fineract databases ($databases): a Fineract node, a batch worker or a tool. Stop them first." >&2
+    src -e "SELECT id, user, host, db, command, time FROM information_schema.processlist WHERE $who" >&2
     exit 1
   fi
 }
+
+# Run a generated SeaTunnel batch job and delete it: it holds the database passwords. No job file means nothing
+# to copy (the generator found every table empty). Usage: run_batch_job <job file> <log>
+run_batch_job() {
+  local conf=$1 log=$2 rc=0
+  [ -f "$conf" ] || return 0
+  JAVA_OPTS="-Duser.timezone=UTC" "$SEATUNNEL_HOME/bin/seatunnel.sh" --config "$conf" -m local > "$log" 2>&1 || rc=$?
+  rm -f "$conf"
+  [ "$rc" = 0 ] || { echo "FAILED, see $log"; exit 1; }
+}
+# And if a script stops before that (an error, Ctrl-C). The CDC job (cdc-sync.conf) is kept for a resume until
+# cdc_cutover.sh removes it.
+trap 'rm -f "$OUT/full-copy.conf" "$OUT"/recopy*.conf "$OUT/rollback/rollback.conf"' EXIT
 
 # MySQL source: a cast that lets SeaTunnel's smallint values into boolean columns while copying (see the SQL).
 boolean_cast_on()  { [ "$SOURCE_ENGINE" != mysql ] || pg < sql/mysql_boolean_cast.sql; }

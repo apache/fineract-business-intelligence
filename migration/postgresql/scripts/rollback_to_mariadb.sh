@@ -65,8 +65,7 @@ t=$(date +%s); step "4. copy with SeaTunnel"
 direct=$(mt "$TARGET" -e "SELECT DISTINCT table_name FROM information_schema.columns WHERE table_schema = DATABASE() AND data_type = 'uuid'")
 python3 -I scripts/gen_seatunnel_rollback_job.py --source "$DB" --target "$TARGET" --out "$RB/rollback.conf" \
   --exclude "$(echo $direct | tr ' ' ,)" > "$RB/job.txt"
-JAVA_OPTS="-Duser.timezone=UTC" "$SEATUNNEL_HOME/bin/seatunnel.sh" --config "$RB/rollback.conf" -m local > "$RB/seatunnel.log" 2>&1 \
-  || { echo "FAILED, see $RB/seatunnel.log"; exit 1; }
+run_batch_job "$RB/rollback.conf" "$RB/seatunnel.log"
 took "$t"
 grep -E "Total (Read|Write|Failed) Count" "$RB/seatunnel.log" | sed 's/^/     /'
 

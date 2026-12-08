@@ -39,6 +39,17 @@ BEGIN
 END $$;
 
 -- 2. Spring Batch's standalone sequences: on MariaDB they are emulated by the batch_*_seq tables.
-SELECT setval('batch_job_seq', GREATEST(:batch_job_seq, COALESCE((SELECT max(job_instance_id) FROM batch_job_instance), 0), 1));
-SELECT setval('batch_job_execution_seq', GREATEST(:batch_job_execution_seq, COALESCE((SELECT max(job_execution_id) FROM batch_job_execution), 0), 1));
-SELECT setval('batch_step_execution_seq', GREATEST(:batch_step_execution_seq, COALESCE((SELECT max(step_execution_id) FROM batch_step_execution), 0), 1));
+SELECT
+    setval(
+        'batch_job_seq', greatest(:batch_job_seq, coalesce((SELECT max(job_instance_id) FROM batch_job_instance), 0), 1)
+    );
+SELECT
+    setval(
+        'batch_job_execution_seq',
+        greatest(:batch_job_execution_seq, coalesce((SELECT max(job_execution_id) FROM batch_job_execution), 0), 1)
+    );
+SELECT
+    setval(
+        'batch_step_execution_seq',
+        greatest(:batch_step_execution_seq, coalesce((SELECT max(step_execution_id) FROM batch_step_execution), 0), 1)
+    );

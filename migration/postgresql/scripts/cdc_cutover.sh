@@ -89,12 +89,19 @@ t=$(date +%s); step "4. copy what changed in the other tables"
 if [ -s "$OUT/cdc-recopy-tables.txt" ]; then
   python3 -I scripts/cdc_followup.py plan --database "$DB" --out-dir "$OUT" > "$OUT/cdc-followup.txt"
   pg < "$OUT/cdc-followup-delete.sql"
-  python3 -I scripts/gen_seatunnel_job.py --database "$DB" --tables "$OUT/cdc-recopy-tables.txt" \
-    --where "$OUT/cdc-followup-where.json" --out "$OUT/recopy.conf" --out-dir "$OUT" > /dev/null
-  JAVA_OPTS="-Duser.timezone=UTC" "$SEATUNNEL_HOME/bin/seatunnel.sh" --config "$OUT/recopy.conf" -m local \
-    > "$OUT/cdc-recopy.log" 2>&1 || { echo "FAILED, see $OUT/cdc-recopy.log"; exit 1; }
+  # Two jobs: SeaTunnel's upsert setting is one for the whole job. Tables appended to (their changed rows were
+  # deleted on PostgreSQL just now, or the whole table) and tables upserted by key (m_command).
+  for mode in append upsert; do
+    rm -f "$OUT/cdc-recopy-$mode.log"
+    python3 -I scripts/gen_seatunnel_job.py --database "$DB" --tables "$OUT/cdc-recopy-tables.txt" \
+      --where "$OUT/cdc-followup-where.json" --mode "$mode" --out "$OUT/recopy-$mode.conf" --out-dir "$OUT" > /dev/null
+    run_batch_job "$OUT/recopy-$mode.conf" "$OUT/cdc-recopy-$mode.log"
+  done
   took "$t"
-  grep -E "Total (Read|Write) Count" "$OUT/cdc-recopy.log" | sed 's/^/     /'
+  for mode in append upsert; do
+    [ -f "$OUT/cdc-recopy-$mode.log" ] || continue
+    grep -E "Total (Read|Write) Count" "$OUT/cdc-recopy-$mode.log" | sed "s/^/     $mode: /"
+  done
   # A row deleted on MariaDB after the start isn't seen by the follow-up copy: then copy that table in full.
   # The lists are read on file descriptor 3: a client run in a container ("docker run -i") would swallow stdin.
   while read -r table <&3; do
@@ -106,8 +113,7 @@ if [ -s "$OUT/cdc-recopy-tables.txt" ]; then
       pg -c "TRUNCATE \"$pt\""
       python3 -I scripts/gen_seatunnel_job.py --database "$DB" --tables "$OUT/recopy-full.txt" \
         --out "$OUT/recopy-full.conf" --out-dir "$OUT" > /dev/null
-      JAVA_OPTS="-Duser.timezone=UTC" "$SEATUNNEL_HOME/bin/seatunnel.sh" --config "$OUT/recopy-full.conf" -m local \
-        > "$OUT/cdc-recopy-full.log" 2>&1 || { echo "FAILED, see $OUT/cdc-recopy-full.log"; exit 1; }
+      run_batch_job "$OUT/recopy-full.conf" "$OUT/cdc-recopy-full.log"
     fi
   done 3< "$OUT/cdc-recopy-tables.txt"
 else
@@ -123,8 +129,14 @@ done 3< "$OUT/cdc-must-be-empty.txt"
 took "$t"
 
 t=$(date +%s); step "6. reset sequences"; reset_sequences; took "$t"
+t=$(date +%s); step "6b. every row has its parent (foreign keys)"
+python3 -I scripts/check_foreign_keys.py --server target --database "$DB" > "$OUT/foreign-keys.txt" \
+  || { echo "FAILED:"; grep FAILED "$OUT/foreign-keys.txt" | sed 's/^/     /'; exit 1; }
+took "$t"
 t=$(date +%s); step "7. restore PostgreSQL report SQL"; restore_report_sql; took "$t"
 t=$(date +%s); step "8. copy the tenant store settings"; python3 -I scripts/copy_tenant_store.py > out/tenant-store.log; took "$t"
 grep -v '^copied' out/tenant-store.log | sed 's/^/     /' || true
-t=$(date +%s); step "9. remove the heartbeat table"; pg -c 'DROP TABLE IF EXISTS cdc_marker'; boolean_cast_off; took "$t"
+t=$(date +%s); step "9. remove the heartbeat table"; pg -c 'DROP TABLE IF EXISTS cdc_marker'; boolean_cast_off
+rm -f "$OUT/cdc-sync.conf"   # the sync's job, kept for a resume until now: it holds the passwords
+took "$t"
 echo "total: $(took "$all")   next: snapshot both sides, compare.py --report, then sql/quiet_target.sql"

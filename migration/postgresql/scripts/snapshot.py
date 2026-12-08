@@ -21,16 +21,21 @@ Runs the same checks on MariaDB, MySQL or PostgreSQL (through the database's own
 command-line client, see dbconn.py) and writes tab-separated files that can be
 compared between the source and the copy:
 
-  row_counts.tsv     exact row count of every table
-  decimal_sums.tsv   sum of every DECIMAL/NUMERIC column of every table
-  date_sums.tsv      count and sum (microseconds, in UTC) of every date and timestamp column
-  time_sums.tsv      count and sum (microseconds) of every TIME column
-  content_sums.tsv   count and checksum of every other column: integers and booleans are summed;
-                     text, uuid, json and binary values are hashed together with the row's id,
-                     so a changed value or a value moved to another row shows up
-  trial_balance.tsv  journal entry count and amount per GL account and side
-  loans.tsv          outstanding balances of every loan
-  savings.tsv        balance of every savings account
+  row_counts.tsv      exact row count of every table
+  decimal_sums.tsv    sum of every DECIMAL/NUMERIC column of every table
+  date_sums.tsv       count and sum (microseconds, in UTC) of every date and timestamp column
+  time_sums.tsv       count and sum (microseconds) of every TIME column
+  content_sums.tsv    count and checksum of every other column (integers, booleans, text, uuid, json, binary):
+                      each value is hashed together with the row's id
+  trial_balance.tsv   journal entry count and amount per GL account and side
+  loans.tsv           outstanding balances of every loan
+  savings.tsv         balance of every savings account
+  foreign_keys.tsv    rows whose parent row is missing, per foreign key (check_foreign_keys.py)
+  schema_version.tsv  the Fineract release that built the database (same_release.py)
+
+A sum alone doesn't see values swapped between rows (two loans' amounts or dates), so in tables with an integer id
+column the decimal and date/time files also hold a sum weighted by the id (SUM(id * value)), and content_sums.tsv
+hashes each value with its id. Tables without an id column get the plain sum and a checksum of the values.
 
 With --tenant-tables (the tenant store database) it also writes tenants.tsv,
 tenant_connections.tsv (pool settings only, no host, user or password) and oidc.tsv.
@@ -50,6 +55,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, str(ROOT / "scripts"))
 import dbconn  # noqa: E402
+from check_foreign_keys import orphans  # noqa: E402
+from same_release import schema_version  # noqa: E402
 
 
 class Db:
@@ -82,6 +89,21 @@ class Db:
         return [r[0] for r in self.query(
             f"SELECT table_name FROM information_schema.tables "
             f"WHERE table_schema = {schema} AND table_type = 'BASE TABLE' ORDER BY table_name;")]
+
+    def int_id_tables(self, schema):
+        """Tables with an integer column named id: their sums are also weighted by the id."""
+        kinds = ", ".join(f"'{t}'" for t in sorted(INTEGER[self.engine]))
+        return {r[0] for r in self.query(
+            f"SELECT table_name FROM information_schema.columns WHERE table_schema = {schema} "
+            f"AND lower(column_name) = 'id' AND data_type IN ({kinds});")}
+
+    def weighted(self, table, value, keyed):
+        """SUM(id * value) as exact text in tables with an integer id ('-' elsewhere), to catch swapped values."""
+        if table not in keyed:
+            return "'-'"
+        if self.engine == "mariadb":
+            return self.text(f"SUM(CAST(`id` AS DECIMAL(20,0)) * {value})")
+        return self.text(f'SUM("id"::numeric * {value})')
 
     def decimal_columns(self):
         schema = "DATABASE()" if self.engine == "mariadb" else "'public'"
@@ -117,8 +139,10 @@ BINARY = {"mariadb": {"binary", "varbinary", "tinyblob", "blob", "mediumblob", "
 def content_sums(db, schema, tables):
     """Count and checksum of every integer, boolean, text, uuid, json and binary column, one scan per table.
 
-    Integers and booleans: the sum. Text and binary: the sum of the first 32 bits of MD5(id | value) over the rows
-    (MD5(value) where the table has no id column), the same bytes on both engines.
+    The sum of the first 32 bits of MD5(id | value) over the rows, the same bytes on both engines, so a changed value
+    or a value moved to another row shows up (a swapped foreign key too). Booleans are hashed as 0 or 1, binary
+    values as their own MD5. Tables without an id column: integers and booleans are summed, text and binary values
+    hashed without the id.
     """
     m = db.engine == "mariadb"
     cols = db.query(f"SELECT table_name, column_name, data_type FROM information_schema.columns "
@@ -131,10 +155,14 @@ def content_sums(db, schema, tables):
     def check(c, dt, keyed):
         q = db.quote(c)
         if dt in INTEGER[db.engine]:
-            return f"SUM({q})" if m else f"SUM({q}::bigint)"
-        if dt in BOOLEAN[db.engine]:
-            return f"SUM({q} + 0)" if m else f"SUM({q}::int)"
-        if dt in BINARY[db.engine]:
+            if not keyed:
+                return f"SUM({q})" if m else f"SUM({q}::bigint)"
+            v = f"CAST({q} AS CHAR)" if m else f"{q}::text"
+        elif dt in BOOLEAN[db.engine]:
+            if not keyed:
+                return f"SUM({q} + 0)" if m else f"SUM({q}::int)"
+            v = f"CAST({q} + 0 AS CHAR)" if m else f"{q}::int::text"
+        elif dt in BINARY[db.engine]:
             v = f"MD5({q})" if m else f"md5({q})"
         elif dt in TEXT[db.engine]:
             v = f"CAST({q} AS CHAR)" if m else f"{q}::text"
@@ -210,58 +238,65 @@ def main():
     counts.sort()
     write_tsv(out / "row_counts.tsv", ["table", "rows"], counts)
 
+    schema = "DATABASE()" if db.engine == "mariadb" else "'public'"
+    keyed = db.int_id_tables(schema)
     columns = db.decimal_columns()
-    sums = union_all(db, [f"SELECT '{t.lower()}', '{c.lower()}', {db.text(f'SUM({db.quote(c)})')} FROM {db.quote(t)}"
-                          for t, c in columns])
+    sums = union_all(db, [f"SELECT '{t.lower()}', '{c.lower()}', {db.text(f'SUM({db.quote(c)})')}, "
+                          f"{db.weighted(t, db.quote(c), keyed)} FROM {db.quote(t)}" for t, c in columns])
     sums.sort()
-    write_tsv(out / "decimal_sums.tsv", ["table", "column", "sum"], sums)
+    write_tsv(out / "decimal_sums.tsv", ["table", "column", "sum", "sum_weighted_by_id"], sums)
 
     # Dates and times: count and sum of microseconds since 1970-01-01 per column, read in UTC,
     # so a shifted time zone or a truncated fraction shows up. Scales to large tables.
     if db.engine == "mariadb":
         kinds = "('date', 'datetime', 'timestamp')"
         def micros(c):
-            return f"SUM(TIMESTAMPDIFF(MICROSECOND, '1970-01-01', {db.quote(c)}))"
-        schema = "DATABASE()"
+            return f"TIMESTAMPDIFF(MICROSECOND, '1970-01-01', {db.quote(c)})"
     else:
         kinds = "('date', 'timestamp without time zone', 'timestamp with time zone')"
         def micros(c):
-            return (f"SUM((EXTRACT(EPOCH FROM ({db.quote(c)}::timestamp - TIMESTAMP '1970-01-01')) "
-                            f"* 1000000)::numeric(30,0))")
-        schema = "'public'"
+            return f"(EXTRACT(EPOCH FROM ({db.quote(c)}::timestamp - TIMESTAMP '1970-01-01')) * 1000000)::numeric(30,0)"
     date_cols = db.query(f"SELECT table_name, column_name FROM information_schema.columns "
                          f"WHERE table_schema = {schema} AND data_type IN {kinds} ORDER BY table_name, column_name;")
     dates = union_all(db, [f"SELECT '{t.lower()}', '{c.lower()}', {db.text(f'COUNT({db.quote(c)})')}, "
-                           f"{db.text(micros(c))} FROM {db.quote(t)}" for t, c in date_cols])
+                           f"{db.text(f'SUM({micros(c)})')}, {db.weighted(t, micros(c), keyed)} FROM {db.quote(t)}"
+                           for t, c in date_cols])
     dates.sort()
-    write_tsv(out / "date_sums.tsv", ["table", "column", "non_null", "sum_micros_since_1970_utc"], dates)
+    write_tsv(out / "date_sums.tsv", ["table", "column", "non_null", "sum_micros_since_1970_utc",
+                                      "sum_weighted_by_id"], dates)
 
     # TIME columns (time of day, no date): count and sum of microseconds since midnight.
     if db.engine == "mariadb":
         time_kind = "('time')"
         def tmicros(c):
-            return (f"SUM(HOUR({db.quote(c)}) * 3600000000 + MINUTE({db.quote(c)}) * 60000000 "
-                             f"+ SECOND({db.quote(c)}) * 1000000 + MICROSECOND({db.quote(c)}))")
+            return (f"(HOUR({db.quote(c)}) * 3600000000 + MINUTE({db.quote(c)}) * 60000000 "
+                    f"+ SECOND({db.quote(c)}) * 1000000 + MICROSECOND({db.quote(c)}))")
     else:
         time_kind = "('time without time zone')"
         def tmicros(c):
-            return f"SUM((EXTRACT(EPOCH FROM {db.quote(c)}) * 1000000)::numeric(30,0))"
+            return f"(EXTRACT(EPOCH FROM {db.quote(c)}) * 1000000)::numeric(30,0)"
     time_cols = db.query(f"SELECT table_name, column_name FROM information_schema.columns "
                          f"WHERE table_schema = {schema} AND data_type IN {time_kind} "
                          f"ORDER BY table_name, column_name;")
     times = union_all(db, [f"SELECT '{t.lower()}', '{c.lower()}', {db.text(f'COUNT({db.quote(c)})')}, "
-                           f"{db.text(tmicros(c))} FROM {db.quote(t)}" for t, c in time_cols])
+                           f"{db.text(f'SUM({tmicros(c)})')}, {db.weighted(t, tmicros(c), keyed)} FROM {db.quote(t)}"
+                           for t, c in time_cols])
     times.sort()
-    write_tsv(out / "time_sums.tsv", ["table", "column", "non_null", "sum_micros_since_midnight"], times)
+    write_tsv(out / "time_sums.tsv", ["table", "column", "non_null", "sum_micros_since_midnight",
+                                      "sum_weighted_by_id"], times)
 
     content = content_sums(db, schema, set(tables))
     write_tsv(out / "content_sums.tsv", ["table", "column", "non_null", "checksum"], content)
+
+    fks = orphans(db.conn)
+    write_tsv(out / "foreign_keys.tsv", ["constraint", "table", "columns", "parent_table", "rows_without_parent"], fks)
+    write_tsv(out / "schema_version.tsv", ["changelog_folder", "latest_file"], schema_version(db.conn))
 
     summary = {
         "engine": "postgres" if a.server == "target" else dbconn.SOURCE_ENGINE, "database": a.database,
         "tables": len(tables), "rows": sum(int(r[1]) for r in counts),
         "decimal_columns": len(columns), "date_columns": len(date_cols), "time_columns": len(time_cols),
-        "content_columns": len(content),
+        "content_columns": len(content), "foreign_keys": len(fks),
     }
 
     if a.tenant_tables:

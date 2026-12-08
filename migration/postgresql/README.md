@@ -86,12 +86,16 @@ connectors need MySQL Connector/J (GPL with the FOSS exception), also for MariaD
 - The **command-line clients**: `mariadb` or `mysql`, and `psql`. Or run them from container images: each client
   setting is a command (see `.env.example`).
 - **The same Fineract release** as the source, to create the PostgreSQL schema with Fineract's own Liquibase
-  (the `liquibase-only` Spring profile).
+  (the `liquibase-only` Spring profile). For a build of Fineract's develop branch, that means the same build:
+  develop's schema changes from one build to the next. The scripts stop if the two sides differ
+  (`scripts/same_release.py`, which compares the latest changelog Liquibase ran in each changelog folder), and the
+  reconciliation report records it.
 - **Accounts**:
   - on the source, an account that can read every Fineract database (`SELECT`); for CDC it also creates a
     replication account (`CREATE USER`, `GRANT`), and for the rollback a database;
   - on PostgreSQL, a superuser (`rds_superuser` on Amazon RDS): the copy loads with
-    `session_replication_role=replica`, so foreign keys don't block tables loaded in parallel;
+    `session_replication_role=replica`, so foreign keys don't block tables loaded in parallel (they are checked
+    once the copy is done);
   - the account Fineract uses on PostgreSQL. It owns the tables the scripts create for user datatables.
 
 Download SeaTunnel and the drivers (check the signatures as with any Apache release):
@@ -114,7 +118,10 @@ cd ..
 Then `cp .env.example .env` and fill it in: the source and target servers and accounts, the client commands, the
 commands that run Fineract's Liquibase, and `SEATUNNEL_JAVA_HOME`. The scripts run from this folder, keep their
 files in `out/` (`out/<database>/` for tenants other than `fineract_default`) and SeaTunnel's checkpoints in
-`data/`. Both hold passwords and data: keep them private.
+`data/`. Both hold data and are written readable by your account only. The generated SeaTunnel jobs hold both
+servers' passwords: a batch job is deleted as soon as it has run, and the CDC job (needed to resume the sync) at the
+end of the cutover. A password may hold any character except a `${name}` placeholder such as `${table_name}`,
+which SeaTunnel replaces in every job setting: the scripts stop if one does.
 
 ## Precautions
 
@@ -149,7 +156,8 @@ Agreed on the dev@ thread. The scripts enforce what they can; the rest is the ba
 
 ## Step 1: the source
 
-- **Fineract stopped** for the copy (the whole copy offline, the cutover with CDC).
+- **Fineract stopped** for the copy (the whole copy offline, the cutover with CDC). The scripts stop if any
+  session other than their own is connected to the tenant store or to any tenant's database.
 - **For CDC only**, the binary log must be on, row-based, with full row images, and kept longer than the longest
   pause of the sync. `log_bin` needs a restart. For example (`config/mariadb/conf.d/binlog.cnf`):
 
@@ -214,7 +222,8 @@ What a copy does:
    its own types. Lists views, routines, triggers and events, which are not copied (`out/source-objects.txt`).
 3. Copies every non-empty table with SeaTunnel (`scripts/gen_seatunnel_job.py` writes the job).
 4. Moves every sequence past the copied ids, and Spring Batch's sequences to the values of the source's
-   `BATCH_*_SEQ` tables.
+   `BATCH_*_SEQ` tables. Then checks every foreign key: the copy loaded without them, so a row whose parent row is
+   missing would otherwise go unnoticed (`scripts/check_foreign_keys.py`).
 5. Puts back the PostgreSQL SQL of the seeded reports, with checks (see [What the scripts handle](#what-the-scripts-handle)).
 6. Copies the tenant store's settings (`scripts/copy_tenant_store.py`): each tenant's name, time zone, country and
    dates, the connection pool settings and the OIDC settings. It keeps PostgreSQL's host, user and password, and
@@ -251,9 +260,10 @@ The cutover:
    arrives on PostgreSQL: then everything written before it has arrived too.
 3. Stops the sync with a savepoint, and only goes on if the savepoint completed (`SAVEPOINT_DONE`). Before this
    point nothing is changed on PostgreSQL, so you can still go back to the source.
-4. Catches up the tables the sync can't follow (below), copying only what changed since the start.
-5. Checks that the large-object tables are still empty, then resets sequences, puts back the report SQL and
-   copies the tenant store settings, as the offline copy does.
+4. Catches up the tables the sync can't follow (below), copying only what changed since the start: one job
+   upserts by key, another appends to the tables whose changed rows it deleted first.
+5. Checks that the large-object tables are still empty, then resets sequences, checks the foreign keys, puts back
+   the report SQL and copies the tenant store settings, as the offline copy does.
 
 If a step after the savepoint fails, fix the cause and run `./scripts/cdc_cutover.sh --after-stop`, which runs those
 steps again. Don't resume the sync then.
@@ -289,8 +299,12 @@ snapshot with Fineract stopped. The snapshot compares:
 - the row count of every table;
 - the sum of every decimal column;
 - the count and sum, in UTC to the microsecond, of every date and timestamp column, and of every `TIME` column;
-- every other column: integers and booleans by their sum; text, UUID, JSON and binary values by a checksum of
-  MD5(id | value) over the rows, so a changed value, or a value moved to another row, shows up;
+- for those three, in tables with an integer `id`, also the sum weighted by the id (`SUM(id * value)`): a plain
+  sum doesn't change when two rows swap their values;
+- every other column (integers, booleans, text, UUID, JSON, binary): a checksum of MD5(id | value) over the rows,
+  so a changed value, or a value moved to another row (a swapped foreign key), shows up;
+- on the target, every foreign key: rows whose parent row is missing;
+- the Fineract release on both sides (the latest Liquibase changelog in each folder);
 - the trial balance per GL account and side, and every loan and savings account balance;
 - in the tenant store: each tenant's name, time zone, country and joined date, the pool settings and the OIDC
   settings.
@@ -496,6 +510,7 @@ comes from, with the full results and logs, is at
 | `scripts/copy_with_seatunnel.sh` | offline copy of one tenant database (`DB=`) |
 | `scripts/cdc_start.sh`, `cdc_pause.sh`, `cdc_resume.sh`, `cdc_cutover.sh` | the CDC sync of one tenant database |
 | `scripts/snapshot.py`, `scripts/compare.py` | the reconciliation |
+| `scripts/check_foreign_keys.py`, `scripts/same_release.py` | rows without their parent row; the same Fineract release on both sides |
 | `scripts/save_report_sql.sh`, `scripts/find_edited_reports.sh` | report SQL, before the copy |
 | `scripts/copy_tenant_store.py` | the tenant store settings |
 | `scripts/rollback_to_mariadb.sh` | rollback after go-live |

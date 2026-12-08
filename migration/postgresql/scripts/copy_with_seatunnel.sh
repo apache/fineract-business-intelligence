@@ -24,6 +24,8 @@ cd "$(dirname "$0")/.."
 LOG=$OUT/seatunnel-copy.log
 seatunnel_java
 fineract_on_mariadb_stopped
+# The target schema must come from the release that wrote the source (TARGET_SCHEMA_CMD).
+python3 -I scripts/same_release.py --database "$DB" > "$OUT/same-release.txt" || { cat "$OUT/same-release.txt" >&2; exit 1; }
 
 all=$(date +%s)
 t=$(date +%s); step "1. empty the target, create user datatables"; prepare_target; took "$t"
@@ -31,13 +33,17 @@ t=$(date +%s); step "2. generate the SeaTunnel job"; python3 -I scripts/gen_seat
 
 t=$(date +%s); step "3. copy with SeaTunnel"
 boolean_cast_on
-JAVA_OPTS="-Duser.timezone=UTC" "$SEATUNNEL_HOME/bin/seatunnel.sh" --config "$OUT/full-copy.conf" -m local > "$LOG" 2>&1 \
-  || { echo "FAILED, see $LOG"; exit 1; }
+rm -f "$LOG"
+run_batch_job "$OUT/full-copy.conf" "$LOG"
 took "$t"
-grep -E "Total (Read|Write|Failed) Count" "$LOG" | sed 's/^/     /'
+{ grep -E "Total (Read|Write|Failed) Count" "$LOG" 2>/dev/null || echo "nothing to copy"; } | sed 's/^/     /'
 
 boolean_cast_off
 t=$(date +%s); step "4. reset sequences"; reset_sequences; took "$t"
+t=$(date +%s); step "4b. every row has its parent (foreign keys)"
+python3 -I scripts/check_foreign_keys.py --server target --database "$DB" > "$OUT/foreign-keys.txt" \
+  || { echo "FAILED:"; grep FAILED "$OUT/foreign-keys.txt" | sed 's/^/     /'; exit 1; }
+took "$t"
 t=$(date +%s); step "5. restore PostgreSQL report SQL"; restore_report_sql; took "$t"
 t=$(date +%s); step "6. copy the tenant store settings"; python3 -I scripts/copy_tenant_store.py > out/tenant-store.log; took "$t"
 grep -v '^copied' out/tenant-store.log | sed 's/^/     /' || true
