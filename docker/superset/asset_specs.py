@@ -217,3 +217,33 @@ DELINQUENCY_METRICS: list[dict] = [
         "expression": "SUM(npa_amount) / NULLIF(SUM(total_portfolio_amount), 0)",
     },
 ]
+
+PIPELINE_FRESHNESS_COLUMNS: list[dict] = [
+    {"name": "source_id",                "type": "TEXT"},
+    {"name": "table_name",               "type": "TEXT"},
+    {"name": "target",                   "type": "TEXT"},
+    {"name": "engine",                   "type": "TEXT"},
+    {"name": "rows_applied",             "type": "NUMERIC"},
+    {"name": "last_source_ts",           "type": "TIMESTAMPTZ", "is_dttm": True},
+    {"name": "last_applied_at",          "type": "TIMESTAMPTZ", "is_dttm": True},
+    {"name": "seconds_since_last_apply", "type": "BIGINT"},
+]
+
+PIPELINE_OWNERSHIP_COLUMNS: list[dict] = [
+    {"name": "source_id",     "type": "TEXT"},
+    {"name": "table_name",    "type": "TEXT"},
+    {"name": "engine",        "type": "TEXT"},
+    {"name": "shadow_engine", "type": "TEXT"},
+    {"name": "cutover_state", "type": "TEXT"},
+    {"name": "updated_at",    "type": "TIMESTAMPTZ", "is_dttm": True},
+]
+
+PIPELINE_DEAD_LETTERED_COLUMNS: list[dict] = [
+    {"name": "hour_bucket",          "type": "TIMESTAMPTZ", "is_dttm": True},
+    {"name": "events_dead_lettered", "type": "BIGINT"},
+]
+
+PIPELINE_ROWS_APPLIED_COLUMNS: list[dict] = [
+    {"name": "minute_bucket", "type": "TIMESTAMPTZ", "is_dttm": True},
+    {"name": "rows_applied",  "type": "BIGINT"},
+]

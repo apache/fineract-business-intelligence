@@ -78,6 +78,99 @@ $$;
 REVOKE ALL ON FUNCTION meta.is_admin_user(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION meta.user_scope(TEXT) FROM PUBLIC;
 
+CREATE OR REPLACE FUNCTION meta.pipeline_table_freshness()
+RETURNS TABLE (
+    source_id TEXT,
+    table_name TEXT,
+    target TEXT,
+    engine TEXT,
+    rows_applied NUMERIC,
+    last_source_ts TIMESTAMPTZ,
+    last_applied_at TIMESTAMPTZ,
+    seconds_since_last_apply BIGINT
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = meta, pg_temp
+AS $$
+    SELECT
+        f.source_id,
+        f.table_name,
+        f.target,
+        f.engine,
+        f.rows_applied,
+        f.last_source_ts,
+        f.last_applied_at,
+        f.seconds_since_last_apply
+    FROM meta.v_table_freshness f
+$$;
+
+CREATE OR REPLACE FUNCTION meta.pipeline_engine_ownership()
+RETURNS TABLE (
+    source_id TEXT,
+    table_name TEXT,
+    engine TEXT,
+    shadow_engine TEXT,
+    cutover_state TEXT,
+    updated_at TIMESTAMPTZ
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = meta, pg_temp
+AS $$
+    SELECT
+        o.source_id,
+        o.table_name,
+        o.engine,
+        o.shadow_engine,
+        o.cutover_state,
+        o.updated_at
+    FROM meta.ingestion_ownership o
+$$;
+
+CREATE OR REPLACE FUNCTION meta.pipeline_dead_lettered_hourly()
+RETURNS TABLE (
+    hour_bucket TIMESTAMPTZ,
+    events_dead_lettered BIGINT
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = meta, pg_temp
+AS $$
+    SELECT
+        date_trunc('hour', a.minute_bucket) AS hour_bucket,
+        SUM(a.events_dead_lettered)::BIGINT AS events_dead_lettered
+    FROM meta.ingestion_audit a
+    GROUP BY date_trunc('hour', a.minute_bucket)
+$$;
+
+CREATE OR REPLACE FUNCTION meta.pipeline_rows_applied_minute()
+RETURNS TABLE (
+    minute_bucket TIMESTAMPTZ,
+    rows_applied BIGINT
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = meta, pg_temp
+AS $$
+    SELECT
+        a.minute_bucket,
+        SUM(a.rows_applied)::BIGINT AS rows_applied
+    FROM meta.ingestion_audit a
+    GROUP BY a.minute_bucket
+$$;
+
+REVOKE ALL ON FUNCTION
+    meta.pipeline_table_freshness(),
+    meta.pipeline_engine_ownership(),
+    meta.pipeline_dead_lettered_hourly(),
+    meta.pipeline_rows_applied_minute()
+FROM PUBLIC;
+
 INSERT INTO meta.source_registry (source_id, tenant_id, display_name, lifecycle_state)
 VALUES ('default', 'default', 'Default Fineract tenant', 'ACTIVE')
 ON CONFLICT (source_id) DO NOTHING;
