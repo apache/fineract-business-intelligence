@@ -24,6 +24,10 @@ any column of the key needs no parent (MATCH SIMPLE, as on both engines).
 
   check_foreign_keys.py --server target --database fineract_default   (PostgreSQL)
   check_foreign_keys.py --server source --database fineract_default   (MariaDB or MySQL)
+  check_foreign_keys.py --server source --database fineract_default --keys-from target
+
+--keys-from target checks the source's rows against PostgreSQL's foreign keys: those are the keys checked after
+the copy, and PostgreSQL may have a key the source doesn't. The copy scripts run it before copying.
 
 Prints every foreign key with rows that miss their parent and exits 1 if there is any. snapshot.py writes the
 same counts to foreign_keys.tsv, and compare.py fails the reconciliation if any count on the target is not 0.
@@ -71,9 +75,27 @@ def orphan_count_sql(quote, table, parent, columns, parent_columns):
             f"AND NOT EXISTS (SELECT 1 FROM {quote(parent)} p WHERE {match});")
 
 
-def orphans(db: dbconn.Db) -> list[list[str]]:
-    """[constraint, table, columns, parent table, rows without a parent] for every foreign key."""
-    keys = db.rows(PG_KEYS if db.engine == "postgres" else MARIADB_KEYS)
+SOURCE_TABLES = ("SELECT table_name FROM information_schema.tables "
+                 "WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE';")
+
+
+def foreign_keys(db: dbconn.Db) -> list[list[str]]:
+    """[constraint, table, parent table, columns, parent columns] for every foreign key of db."""
+    return db.rows(PG_KEYS if db.engine == "postgres" else MARIADB_KEYS)
+
+
+def on_source(db: dbconn.Db, keys: list[list[str]]) -> list[list[str]]:
+    """The target's keys with table names spelt as on the source (MariaDB's names keep their case, BATCH_*);
+    keys whose table or parent the source doesn't have are left out: nothing to check there."""
+    names = {t.lower(): t for (t,) in db.rows(SOURCE_TABLES)}
+    return [[n, names[t.lower()], names[p.lower()], c, pc] for n, t, p, c, pc in keys
+            if t.lower() in names and p.lower() in names]
+
+
+def orphans(db: dbconn.Db, keys: list[list[str]] | None = None) -> list[list[str]]:
+    """[constraint, table, columns, parent table, rows without a parent] for every foreign key (of db, or the
+    given keys)."""
+    keys = foreign_keys(db) if keys is None else keys
     rows = []
     for i in range(0, len(keys), 50):
         chunk = keys[i:i + 50]
@@ -85,12 +107,23 @@ def orphans(db: dbconn.Db) -> list[list[str]]:
     return rows
 
 
+def keys_for(db: dbconn.Db, server: str, database: str, keys_from: str | None) -> list[list[str]] | None:
+    """The keys to check on db: None for its own, else the other server's (mapped to the source's names)."""
+    if keys_from in (None, server):
+        return None
+    keys = foreign_keys(dbconn.Db(keys_from, database))
+    return on_source(db, keys) if server == "source" else keys
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--server", choices=["source", "target"], required=True)
     p.add_argument("--database", required=True)
+    p.add_argument("--keys-from", choices=["source", "target"],
+                   help="whose foreign keys to check (default: the --server's own)")
     a = p.parse_args()
-    rows = orphans(dbconn.Db(a.server, a.database))
+    db = dbconn.Db(a.server, a.database)
+    rows = orphans(db, keys_for(db, a.server, a.database, a.keys_from))
     bad = [r for r in rows if r[4] != "0"]
     for name, t, c, parent, n in bad:
         print(f"FAILED: {n} rows of {t} ({c}) have no row in {parent} (foreign key {name})")

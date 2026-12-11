@@ -57,7 +57,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, str(ROOT / "scripts"))
 import dbconn  # noqa: E402
-from check_foreign_keys import orphans  # noqa: E402
+from check_foreign_keys import keys_for, orphans  # noqa: E402
 from same_release import schema_version  # noqa: E402
 
 
@@ -183,12 +183,13 @@ def row_value(db, c, dt):
 
 def row_checksum(db, columns):
     """Sum of the first 32 bits of MD5 of each row's values: every value as '<length>:<text>', NULL as 'n', in
-    column-name order (the engines may order columns differently). None if a column type is unknown."""
+    column-name order (the engines may order columns differently). Raises ValueError naming a column whose type
+    it doesn't know."""
     values = []
     for c, dt in sorted(columns, key=lambda col: col[0].lower()):
         v = row_value(db, c, dt)
         if v is None:
-            return None
+            raise ValueError(f"column {c} has type {dt}")
         if db.engine == "mariadb":
             values.append(f"COALESCE(CONCAT(CHAR_LENGTH({v}), ':', {v}), 'n')")
         else:
@@ -247,9 +248,10 @@ def content_sums(db, schema, tables, keyed_by_int):
                 parts += [db.text(f"COUNT({db.quote(c)})"), db.text(expr)]
                 names.append(c.lower())
         if t not in keyed_by_int:
-            expr = row_checksum(db, columns)
-            if expr is None:
-                sys.exit(f"content_sums: {t} has a column type the whole-row checksum doesn't know")
+            try:
+                expr = row_checksum(db, columns)
+            except ValueError as e:
+                sys.exit(f"content_sums: table {t}: {e}, which the whole-row checksum doesn't know")
             parts += [db.text("COUNT(*)"), db.text(expr)]
             names.append(ROW)
         if names:
@@ -292,6 +294,8 @@ def main():
                    help="source: the MariaDB/MySQL server, target: the PostgreSQL server (settings in .env)")
     p.add_argument("--database", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--keys-from", choices=["source", "target"],
+                   help="foreign_keys.tsv: check the other server's foreign keys (see check_foreign_keys.py)")
     p.add_argument("--tenant-tables", action="store_true",
                    help="the tenant store database: its settings instead of the balances")
     a = p.parse_args()
@@ -348,7 +352,7 @@ def main():
     content = content_sums(db, schema, set(tables), keyed)
     write_tsv(out / "content_sums.tsv", ["table", "column", "non_null", "checksum"], content)
 
-    fks = orphans(db.conn)
+    fks = orphans(db.conn, keys_for(db.conn, a.server, a.database, a.keys_from))
     write_tsv(out / "foreign_keys.tsv", ["constraint", "table", "columns", "parent_table", "rows_without_parent"], fks)
     write_tsv(out / "schema_version.tsv", ["changelog_folder", "latest_file"], schema_version(db.conn))
 

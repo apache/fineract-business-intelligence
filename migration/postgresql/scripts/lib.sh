@@ -78,20 +78,35 @@ fineract_on_mariadb_stopped() {
   fi
 }
 
-# Run a generated SeaTunnel batch job and delete it: it holds the database passwords. No job file means nothing
-# to copy (the generator found every table empty). Usage: run_batch_job <job file> <log>
 source_foreign_keys() {
-  # The copy loads without foreign-key checks and checks them afterwards, so a row that already misses its parent
-  # on the source would stop the copy only after it ran. Check the source first and say what to do.
-  if ! python3 -I scripts/check_foreign_keys.py --server source --database "$DB" > "$OUT/source-foreign-keys.txt"; then
+  # The copy loads without foreign-key checks and checks PostgreSQL's foreign keys afterwards, so a row that
+  # already misses its parent on the source would stop the copy only after it ran. Check the source's rows against
+  # the target's keys first and say what to do. SOURCE_FOREIGN_KEYS_TSV: the foreign_keys.tsv of a "before"
+  # snapshot just taken with --keys-from target (copy_all_tenants.sh), read instead of scanning again.
+  local bad rc=0
+  if [ -n "${SOURCE_FOREIGN_KEYS_TSV:-}" ]; then
+    bad=$(awk -F'\t' 'NR > 1 && $5 != "0" { printf "FAILED: %s rows of %s (%s) have no row in %s (foreign key %s)\n", $5, $2, $3, $4, $1 }' \
+      "$SOURCE_FOREIGN_KEYS_TSV")
+  else
+    python3 -I scripts/check_foreign_keys.py --server source --database "$DB" --keys-from target \
+      > "$OUT/source-foreign-keys.txt" 2>&1 || rc=$?
+    bad=$(grep FAILED "$OUT/source-foreign-keys.txt" || true)
+    if [ "$rc" != 0 ] && [ -z "$bad" ]; then  # the check itself failed, not the data
+      echo "FAILED: the foreign-key check of the source didn't run:" >&2; cat "$OUT/source-foreign-keys.txt" >&2
+      exit 1
+    fi
+  fi
+  if [ -n "$bad" ]; then
     echo "FAILED: rows on the source ($DB) already miss their parent row:" >&2
-    grep FAILED "$OUT/source-foreign-keys.txt" | sed 's/^FAILED: /     /' >&2
+    echo "$bad" | sed 's/^FAILED: /     /' >&2
     echo "The copy would load them and then fail its foreign-key check. Fix them on the source first (see the" >&2
     echo "README, \"Rows that miss their parent on the source\"), then run this again." >&2
     exit 1
   fi
 }
 
+# Run a generated SeaTunnel batch job and delete it: it holds the database passwords. No job file means nothing
+# to copy (the generator found every table empty). Usage: run_batch_job <job file> <log>
 run_batch_job() {
   local conf=$1 log=$2 rc=0
   [ -f "$conf" ] || return 0

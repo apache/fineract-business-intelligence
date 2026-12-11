@@ -177,12 +177,14 @@ Agreed on the dev@ thread. The scripts enforce what they can; the rest is the ba
   `tst_tst_tst` works on MariaDB and offers no choices on PostgreSQL. Look for such links before the move.
 - **Rows that miss their parent on the source.** A row can point at a parent row that no longer exists, for
   example when it was loaded or deleted with `FOREIGN_KEY_CHECKS=0`. The copy loads without foreign-key checks
-  and checks every key afterwards, so such a row would stop it only after it ran. The copy and the CDC sync
-  therefore check the source first and stop with the list (`out/source-foreign-keys.txt`). Check it yourself
-  early, during the dry run:
+  and checks PostgreSQL's keys afterwards, so such a row would stop it only after it ran. The copy and the CDC
+  sync therefore check the source's rows against PostgreSQL's keys first (the target schema exists by then, and
+  it may have a key the source doesn't), and stop with the list (`out/source-foreign-keys.txt`).
+  `copy_all_tenants.sh` reads this from the "before" snapshot it has just taken, so each tenant is scanned once.
+  Check it yourself early, during the dry run, once the target schema exists:
 
   ```sh
-  python3 scripts/check_foreign_keys.py --server source --database fineract_default
+  python3 scripts/check_foreign_keys.py --server source --database fineract_default --keys-from target
   ```
 
   Each line names the table, the column and the missing parent. Decide with the people who know the data whether
