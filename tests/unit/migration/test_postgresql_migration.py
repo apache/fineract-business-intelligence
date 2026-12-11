@@ -161,6 +161,9 @@ class FakeSnapshotDb:
     def text(self, expr):
         return f"CAST({expr} AS CHAR)" if self.engine == "mariadb" else f"CAST({expr} AS TEXT)"
 
+    micros = snapshot.Db.micros
+    time_micros = snapshot.Db.time_micros
+
     def query(self, sql):
         if "information_schema.columns" in sql:
             return self.columns
@@ -174,20 +177,52 @@ class FakeSnapshotDb:
 ])
 def test_integer_columns_are_hashed_with_the_row_id(engine, expected):
     db = FakeSnapshotDb(engine, [["m_loan", "id", "bigint"], ["m_loan", "client_id", "bigint"]])
-    snapshot.content_sums(db, "'public'", {"m_loan"})
+    snapshot.content_sums(db, "'public'", {"m_loan"}, {"m_loan"})
     assert any(expected in s for s in db.statements), db.statements
 
 
 def test_boolean_columns_are_hashed_as_0_or_1():
     db = FakeSnapshotDb("postgres", [["m_loan", "id", "bigint"], ["m_loan", "is_npa", "boolean"]])
-    snapshot.content_sums(db, "'public'", {"m_loan"})
+    snapshot.content_sums(db, "'public'", {"m_loan"}, {"m_loan"})
     assert any("\"is_npa\"::int::text" in s for s in db.statements)
 
 
 def test_tables_without_id_keep_the_plain_sum():
     db = FakeSnapshotDb("mariadb", [["m_trial_balance", "office_id", "bigint"]])
-    snapshot.content_sums(db, "DATABASE()", {"m_trial_balance"})
+    snapshot.content_sums(db, "DATABASE()", {"m_trial_balance"}, set())
     assert any("SUM(`office_id`)" in s for s in db.statements)
+
+
+@pytest.mark.parametrize("engine", ["mariadb", "postgres"])
+def test_tables_without_an_integer_id_get_a_whole_row_checksum(engine):
+    db = FakeSnapshotDb(engine, [["m_appuser_role", "role_id", "bigint"], ["m_appuser_role", "appuser_id", "bigint"],
+                                 ["m_loan", "id", "bigint"], ["m_loan", "client_id", "bigint"]])
+    rows = snapshot.content_sums(db, "'public'", {"m_appuser_role", "m_loan"}, {"m_loan"})
+    assert [r[:2] for r in rows if r[1] == snapshot.ROW] == [["m_appuser_role", snapshot.ROW]]
+    link = next(s for s in db.statements if "m_appuser_role" in s)
+    # Both values of a row in one hash, in column-name order whatever order the engine lists them in.
+    assert link.index("appuser_id") < link.rindex("role_id")
+    assert ("CONCAT_WS(" if engine == "mariadb" else "concat_ws(") in link
+
+
+@pytest.mark.parametrize("engine, column_type, expected", [
+    ("mariadb", "decimal", "TRIM(TRAILING '0' FROM CAST(`v` AS CHAR))"),
+    ("postgres", "numeric", "rtrim(rtrim(CAST(\"v\" AS TEXT), '0'), '.')"),
+    ("mariadb", "datetime", "TIMESTAMPDIFF(MICROSECOND, '1970-01-01', `v`)"),
+    ("postgres", "timestamp with time zone", "EXTRACT(EPOCH FROM (\"v\"::timestamp"),
+    ("mariadb", "tinyint", "CAST(`v` AS CHAR)"),
+    ("postgres", "boolean", "\"v\"::int::text"),
+    ("mariadb", "blob", "MD5(`v`)"),
+    ("postgres", "oid", "md5(lo_get(\"v\"))"),
+])
+def test_whole_row_values_have_the_same_text_on_both_engines(engine, column_type, expected):
+    assert expected in snapshot.row_value(FakeSnapshotDb(engine, []), "v", column_type)
+
+
+def test_whole_row_checksum_refuses_an_unknown_column_type():
+    db = FakeSnapshotDb("postgres", [["t", "v", "double precision"]])
+    with pytest.raises(SystemExit):
+        snapshot.content_sums(db, "'public'", {"t"}, set())
 
 
 def test_snapshot_label_keeps_null_apart_from_the_text_null():
