@@ -359,8 +359,11 @@ $rep.actions | Format-Table kind, name
 When replacing a generation or moving a source between Connect clusters, the reconciler retains the previous connector and
 its replication slots until a later run observes the desired connector with matching configuration and a nonempty task set
 in its desired state (`RUNNING`, or `PAUSED` for a paused source). A successful config PUT does not authorize cleanup in the
-same run. Missing, failed, or unobserved replacements remain deferred. Ordinary orphan cleanup for sources no longer
-desired still follows the configured deletion limit. Readiness is a point-in-time observation, not a guarantee that the
+same run. Missing, failed, or unobserved replacements remain deferred. The report shows `hold_slot_cleanup` while a
+replacement is pending. Slots belonging to observed connectors are retained; inactive slots whose connectors are gone
+can be removed. The cleanup check runs again when the observed connector set changes or a stale slot remains active.
+Ordinary orphan cleanup for sources no longer desired still follows the configured deletion limit.
+Readiness is a point-in-time observation, not a guarantee that the
 replacement will remain healthy after cleanup.
 
 **Step 4. Confirm it works. Look at the task, not only the connector.**
@@ -968,6 +971,7 @@ docker exec fineract-bi-fineract-db psql -U root -d postgres -c "DROP DATABASE f
 | `docker ... error during connect ... dockerDesktopLinuxEngine` | Docker Desktop is not running. Start it and wait. |
 | Connector `RUNNING` but task `FAILED`: "position no longer available on the server" | Kafka Connect kept a deleted connector's saved log position and a re-created database does not have it. Use a new source id, or add a generation floor row for the id. `retire-source` prevents this. |
 | CDC warehouse count stays 0 | Check the connector **task**, that the slot is `active`, that you registered the source and waited about 8 s before `reconcile-connectors`, and the dead-letter topic. |
+| `hold_slot_cleanup` persists | Check the replacement connector and every task through the Connect status API, its managed configuration, and the reported reason. Fix failed tasks or an unreachable cluster, then rerun `reconcile-connectors`. Monitor inactive replication slots and WAL retained on the source. |
 | Dead letters `UNKNOWN_SOURCE` | Events arrived before the sink knew the source. Register the source and ownership in the warehouse, then replay using `dlt-replay` (`--reason=UNKNOWN_SOURCE --source=<source-id>`). |
 | `reconcile-source` `FAILED` on tables with rows | The warehouse is missing data (see above), or the source changed in the last few seconds. |
 | dbt tests fail for a removed source (`assert_no_orphan_sources_in_marts`) | Orphaned derived rows. Run `retire-source --source-id <id>`, then `dbt build`. |

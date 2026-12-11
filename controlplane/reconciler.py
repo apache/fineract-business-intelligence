@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from controlplane import secrets
 from controlplane.connectors import (
     MANAGED_PREFIX,
+    ActionKind,
     CdcSettings,
     ConnectClient,
     DesiredConnector,
@@ -155,9 +156,10 @@ def reconcile(
     pending_sources = frozenset(
         d.source_id for d in desired if not connector_ready(d, observed.get(d.cluster, {}).get(d.name))
     )
-    actions, deferred = plan_actions(desired, observed, settings, protected)
+    actions, deferred = plan_actions(desired, observed, settings, protected, pending_sources)
     report.deferred = deferred
 
+    deleted_connectors: set[tuple[str, str]] = set()
     for action in actions:
         entry = {"kind": action.kind.value, "name": action.name, "cluster": action.cluster}
         if not dry_run:
@@ -168,13 +170,20 @@ def reconcile(
                 report.errors.append(entry)
                 continue
         report.actions.append(entry)
+        if not dry_run and action.kind == ActionKind.DELETE:
+            deleted_connectors.add((action.cluster, action.name))
 
     if not dry_run:
         _record_observed(conn, desired, observed)
         if settings.drop_stale_slots:
+            slot_observed = {
+                cluster: {name: connector for name, connector in connectors.items()
+                          if (cluster, name) not in deleted_connectors}
+                for cluster, connectors in observed.items()
+            }
             report.actions.extend(
                 cleanup_stale_slots(
-                    conn, state, observed, shard_index, shard_count, report, connect_source,
+                    conn, state, slot_observed, shard_index, shard_count, report, connect_source,
                     all_clusters_observed=set(observed) == set(clients),
                     protected_sources=pending_sources,
                 )
@@ -233,7 +242,10 @@ class SlotCleanup:
     remaining: list[str] = field(default_factory=list)
 
 
-def drop_slots(source: SourceRecord, keep: str | None, connect_source: Callable = pg_connect) -> SlotCleanup:
+def drop_slots(
+    source: SourceRecord, keep: str | None, connect_source: Callable = pg_connect,
+    protected_slots: frozenset[str] = frozenset(),
+) -> SlotCleanup:
     src = connect_source(source_pg_config(source, secrets.resolve(source.secret_ref, source.source_id)))
     result = SlotCleanup()
     prefix = f"fbi_{source.source_id.replace('-', '_')}_g"
@@ -241,6 +253,8 @@ def drop_slots(source: SourceRecord, keep: str | None, connect_source: Callable 
         cur = src.cursor()
         cur.execute("SELECT slot_name, active FROM pg_replication_slots WHERE database = current_database()")
         for slot in stale_slots([(r[0], bool(r[1])) for r in cur.fetchall()], source.source_id, keep):
+            if slot in protected_slots:
+                continue
             cur.execute("SELECT pg_drop_replication_slot(%s)", (slot,))
             result.dropped.append(slot)
         src.commit()
@@ -272,9 +286,21 @@ def cleanup_stale_slots(
     desired_slots = {d.source_id: d.config.get("slot.name") for d in state.connectors}
     kafka_sources = kafka_owned_sources(conn)
     observed_names = {name for conns in observed.values() for name in conns}
+    observed_slots = set()
+    for connectors in observed.values():
+        for name, connector in connectors.items():
+            configured_slot = connector.config.get("slot.name")
+            if configured_slot:
+                observed_slots.add(configured_slot)
+            source_name, separator, generation = name.rpartition("-g")
+            if separator and source_name.startswith(MANAGED_PREFIX) and generation.isdigit():
+                source_id = source_id_from_connector(name)
+                observed_slots.add(f"fbi_{source_id.replace('-', '_')}_g{generation}")
     actions: list[dict] = []
     for s in SourceRegistry(conn).list(shard_index=shard_index, shard_count=shard_count):
-        if s.source_id in protected_sources:
+        if s.source_id in protected_sources and not all_clusters_observed:
+            actions.append({"kind": "hold_slot_cleanup", "source_id": s.source_id,
+                            "reason": "a Connect cluster could not be observed"})
             continue
         if not s.db_host or not s.secret_ref or s.labels.get("synthetic"):
             continue
@@ -283,12 +309,21 @@ def cleanup_stale_slots(
             continue
         if s.capture_generation == 0 and s.source_id not in desired_slots and s.lifecycle_state != "RETIRED":
             continue
+        if s.source_id in protected_sources:
+            actions.append({
+                "kind": "hold_slot_cleanup",
+                "source_id": s.source_id,
+                "reason": f"replacement g{s.capture_generation} not ready; observed connector slots retained",
+            })
         tombstone = s.lifecycle_state == "RETIRED" and bool(s.labels.get("forget_after_cleanup"))
-        check_key = slot_check_key(s, kafka_sources)
+        source_connectors = sorted(
+            name for name in observed_names if source_id_from_connector(name) == s.source_id
+        )
+        check_key = f"{slot_check_key(s, kafka_sources)}:{','.join(source_connectors)}"
         if not _slot_check_due(conn, s.source_id, check_key, tombstone_interval if tombstone else interval):
             continue
         try:
-            cleanup = drop_slots(s, keep, connect_source)
+            cleanup = drop_slots(s, keep, connect_source, observed_slots)
         except Exception as exc:  # noqa: BLE001
             conn.rollback()
             _mark_slot_checked(conn, s.source_id, check_key)
@@ -297,8 +332,9 @@ def cleanup_stale_slots(
             continue
         for slot in cleanup.dropped:
             actions.append({"kind": "drop_slot", "name": slot, "source_id": s.source_id})
-        _mark_slot_checked(conn, s.source_id, check_key)
-        conn.commit()
+        if not cleanup.remaining:
+            _mark_slot_checked(conn, s.source_id, check_key)
+            conn.commit()
         if not tombstone:
             continue
         connector_left = any(source_id_from_connector(n) == s.source_id for n in observed_names)

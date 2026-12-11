@@ -175,7 +175,69 @@ def test_new_generation_keeps_old_connector_and_slots_until_observed_ready(
     assert old in connect.connectors
     assert src.dropped == []
     assert old in report.deferred
+    assert any(a["kind"] == "hold_slot_cleanup" and a["source_id"] == "bank-a" for a in report.actions)
     assert bool(report.errors) is create_fails
+
+
+def test_pending_replacement_cleans_orphaned_inactive_slot(fake_registry, contract, monkeypatch):
+    fake_registry["sources"] = [source("bank-a", generation=2)]
+    fake_registry["kafka"] = {"bank-a"}
+    monkeypatch.setattr(reconciler, "_slot_check_due", lambda *args: True)
+    src = FakeSource([("fbi_bank_a_g0", False), ("fbi_bank_a_g1", False)])
+    conn = FakeConnection(FakeCursor(fetchall_results=[[("bank-a",)]]))
+
+    report = reconcile(
+        conn, contract, settings(max_creates_per_run=0), clients={"default": FakeConnect({})},
+        connect_source=lambda cfg: src,
+    )
+
+    assert src.dropped == ["fbi_bank_a_g0", "fbi_bank_a_g1"]
+    assert any(a["kind"] == "hold_slot_cleanup" and a["source_id"] == "bank-a" for a in report.actions)
+
+
+def test_active_orphan_slot_is_retried_after_it_becomes_inactive(fake_registry, contract, monkeypatch):
+    fake_registry["sources"] = [source("bank-a", generation=1)]
+    fake_registry["kafka"] = {"bank-a"}
+    monkeypatch.setattr(reconciler, "_slot_check_due", lambda *args: True)
+    src = FakeSource([("fbi_bank_a_g0", True)])
+    conn = FakeConnection(FakeCursor(fetchall_results=[[("bank-a",)], [("bank-a",)]]))
+
+    def run():
+        return reconcile(
+            conn, contract, settings(max_creates_per_run=0), clients={"default": FakeConnect({})},
+            connect_source=lambda cfg: src,
+        )
+
+    run()
+    assert src.dropped == []
+    assert not any("INSERT INTO meta.slot_check" in sql for sql, _ in conn.cursor().executed)
+
+    src.slots[0] = ("fbi_bank_a_g0", False)
+    report = run()
+    assert src.dropped == ["fbi_bank_a_g0"]
+    assert any(a["kind"] == "drop_slot" for a in report.actions)
+
+
+def test_replacement_readiness_ignores_unmanaged_observed_keys(fake_registry, contract, monkeypatch):
+    current = source("bank-a", generation=1)
+    fake_registry["sources"] = [current]
+    fake_registry["kafka"] = {"bank-a"}
+    monkeypatch.setattr(reconciler, "_slot_check_due", lambda *args: True)
+    config = reconciler.build_connector_config(current, contract, settings())
+    old, new = "fbi-src-bank-a-g0", "fbi-src-bank-a-g1"
+    connect = FakeConnect({
+        old: observed(old),
+        new: ObservedConnector(new, {**config, "connect.internal.setting": "server-default"}, "RUNNING", ("RUNNING",)),
+    })
+    src = FakeSource([("fbi_bank_a_g0", False), ("fbi_bank_a_g1", True)])
+    conn = FakeConnection(FakeCursor(fetchall_results=[[("bank-a",)]]))
+
+    report = reconcile(conn, contract, settings(), clients={"default": connect}, connect_source=lambda cfg: src)
+
+    assert connect.deleted == [old]
+    assert not any(action[0] == "update" for action in connect.executed)
+    assert src.dropped == ["fbi_bank_a_g0"]
+    assert report.errors == []
 
 
 def test_observed_ready_replacement_allows_old_connector_and_slot_cleanup(fake_registry, contract, monkeypatch):

@@ -117,11 +117,11 @@ def test_plan_creates_updates_restarts_and_deletes():
     assert deferred == []
 
 
-def test_settings_that_are_no_longer_desired_count_as_drift():
+def test_server_added_settings_do_not_count_as_drift():
     name = connector_name("s1", 0)
     observed = {"default": {name: _observed(name, config={"a": "1", "producer.override.acks": "all", "name": name})}}
     actions, _ = plan_actions([_desired(1)], observed, settings())
-    assert [(a.kind, a.name) for a in actions] == [(ActionKind.UPDATE, name)]
+    assert actions == []
     clean = {"default": {name: _observed(name, config={"a": "1", "name": name})}}
     assert plan_actions([_desired(1)], clean, settings())[0] == []
 
@@ -170,7 +170,7 @@ def test_replacement_absent_keeps_the_previous_generation(max_creates):
         ("RUNNING", (), {"a": "1"}, False, False),
         ("FAILED", ("RUNNING",), {"a": "1"}, False, False),
         ("RUNNING", ("RUNNING",), {"a": "stale"}, False, False),
-        ("RUNNING", ("RUNNING",), {"a": "1", "stale": "value"}, False, False),
+        ("RUNNING", ("RUNNING",), {"a": "1", "stale": "value"}, False, True),
         ("RUNNING", ("RUNNING",), {"a": "1"}, True, False),
         ("PAUSED", ("PAUSED",), {"a": "1"}, True, True),
     ],

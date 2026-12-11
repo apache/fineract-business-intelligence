@@ -212,7 +212,6 @@ def connector_ready(desired: DesiredConnector, observed: ObservedConnector | Non
         and bool(observed.task_states)
         and all(state == expected_state for state in observed.task_states)
         and all(observed.config.get(key) == value for key, value in desired.config.items())
-        and not (set(observed.config) - set(desired.config) - {"name"})
     )
 
 
@@ -221,14 +220,16 @@ def plan_actions(
     observed: dict[str, dict[str, ObservedConnector]],
     settings: CdcSettings,
     protected: frozenset[str] = frozenset(),
+    pending_sources: frozenset[str] | None = None,
 ) -> tuple[list[ConnectorAction], list[str]]:
     actions: list[ConnectorAction] = []
     deferred: list[str] = []
     creates = deletes = 0
     desired_by_cluster: dict[str, set[str]] = {}
-    pending_sources = {
-        d.source_id for d in desired if not connector_ready(d, observed.get(d.cluster, {}).get(d.name))
-    }
+    if pending_sources is None:
+        pending_sources = frozenset(
+            d.source_id for d in desired if not connector_ready(d, observed.get(d.cluster, {}).get(d.name))
+        )
 
     for d in sorted(desired, key=lambda x: x.name):
         desired_by_cluster.setdefault(d.cluster, set()).add(d.name)
@@ -246,8 +247,7 @@ def plan_actions(
                 actions.append(ConnectorAction(ActionKind.PAUSE, d.name, d.cluster, d.source_id))
             continue
         drift = {k: v for k, v in d.config.items() if obs.config.get(k) != v}
-        stale = set(obs.config) - set(d.config) - {"name"}
-        if drift or stale:
+        if drift:
             actions.append(ConnectorAction(ActionKind.UPDATE, d.name, d.cluster, d.source_id, d.config))
         if d.paused and obs.state != "PAUSED":
             actions.append(ConnectorAction(ActionKind.PAUSE, d.name, d.cluster, d.source_id))
