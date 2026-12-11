@@ -175,6 +175,19 @@ Agreed on the dev@ thread. The scripts enforce what they can; the rest is the ba
 - **Values that only match when case is ignored.** MariaDB and MySQL compare text without case by default,
   PostgreSQL exactly. A datatable dropdown column pointing at code `TST_TST_TST` when the code is stored as
   `tst_tst_tst` works on MariaDB and offers no choices on PostgreSQL. Look for such links before the move.
+- **Rows that miss their parent on the source.** A row can point at a parent row that no longer exists, for
+  example when it was loaded or deleted with `FOREIGN_KEY_CHECKS=0`. The copy loads without foreign-key checks
+  and checks every key afterwards, so such a row would stop it only after it ran. The copy and the CDC sync
+  therefore check the source first and stop with the list (`out/source-foreign-keys.txt`). Check it yourself
+  early, during the dry run:
+
+  ```sh
+  python3 scripts/check_foreign_keys.py --server source --database fineract_default
+  ```
+
+  Each line names the table, the column and the missing parent. Decide with the people who know the data whether
+  to delete those rows or put back their parent rows; the scripts don't change the source. Then run the check
+  again.
 
 ## Step 2: the target
 
@@ -214,7 +227,8 @@ For each tenant in the source's tenant store, it takes the "before" snapshot of 
 "after" snapshot of PostgreSQL and compares them; then the same for the tenant store. It exits 1 if any tenant
 fails or doesn't reconcile. One tenant at a time: `DB=<database> ./scripts/copy_with_seatunnel.sh` (then step 4).
 
-What a copy does:
+What a copy does (it first stops if rows on the source already miss their parent row, see
+[Step 1](#step-1-the-source)):
 
 1. Empties the Liquibase-created target, keeping Liquibase's own history (it belongs to PostgreSQL's dialect), and
    creates the user datatables the way Fineract does on PostgreSQL (`scripts/gen_datatables_ddl.py`).
@@ -303,6 +317,10 @@ snapshot with Fineract stopped. The snapshot compares:
   sum doesn't change when two rows swap their values;
 - every other column (integers, booleans, text, UUID, JSON, binary): a checksum of MD5(id | value) over the rows,
   so a changed value, or a value moved to another row (a swapped foreign key), shows up;
+- in tables without an integer `id` (link tables such as `m_appuser_role` and `m_role_permission`, Spring Batch's
+  tables, `m_trial_balance`): also a checksum of every whole row, all its values taken together (the
+  `(whole row)` line of `content_sums.tsv`). Plain sums there don't change when two rows swap a value, for example
+  a role given to the wrong user;
 - on the target, every foreign key: rows whose parent row is missing;
 - the Fineract release on both sides (the latest Liquibase changelog in each folder);
 - the trial balance per GL account and side, and every loan and savings account balance;

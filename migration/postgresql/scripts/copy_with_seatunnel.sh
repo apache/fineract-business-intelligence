@@ -26,6 +26,8 @@ seatunnel_java
 fineract_on_mariadb_stopped
 # The target schema must come from the release that wrote the source (TARGET_SCHEMA_CMD).
 python3 -I scripts/same_release.py --database "$DB" > "$OUT/same-release.txt" || { cat "$OUT/same-release.txt" >&2; exit 1; }
+# Rows that already miss their parent on the source would fail the check after the copy: stop before it.
+source_foreign_keys
 
 all=$(date +%s)
 t=$(date +%s); step "1. empty the target, create user datatables"; prepare_target; took "$t"
