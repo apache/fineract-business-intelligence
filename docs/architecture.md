@@ -210,11 +210,11 @@ The pipeline log prefix is `[pipeline]` with a UTC timestamp:
 
 To avoid full-table scans on every pipeline run, the extractor uses a **watermark table** in the warehouse to track the most recent row seen for each source table.
 
-> This section describes the **Python engine**. Log-based CDC (Debezium, Kafka and a Java sink) is available as a second engine and is described in [cdc-ingestion.md](cdc-ingestion.md) and section 9 below. The rest of this paragraph applies to the Python engine only: it is watermark-based polling, not log-based CDC. The extractor issues a `SELECT ... WHERE last_modified_on_utc > <watermark>` query against `bi_connector_source` on each run — it does not read the Postgres replication log. This is sufficient for Fineract's audit-column update pattern and needs no logical replication setup on the source, but it has one consequence worth knowing: **incremental mode never observes deletes.** A row removed at the source has no `last_modified_on_utc` to poll for, so it lingers in the warehouse until it is caught another way — see "Delete Detection" below.
+> This section describes the **Python engine**. Log-based CDC (Debezium, Kafka and a Java sink) is available as a second engine and is described in [cdc-ingestion.md](cdc-ingestion.md) and section 8 below. The rest of this paragraph applies to the Python engine only: it is watermark-based polling, not log-based CDC. The extractor issues a `SELECT ... WHERE last_modified_on_utc > <watermark>` query against `bi_connector_source` on each run — it does not read the Postgres replication log. This is sufficient for Fineract's audit-column update pattern and needs no logical replication setup on the source, but it has one consequence worth knowing: **incremental mode doesn't see deletes on tables with a cursor column.** A row removed at the source has no `last_modified_on_utc` to poll for, so on those tables it lingers in the warehouse until it is caught another way — see "Delete Detection" below.
 
 ### Delete Detection
 
-The extractor also supports a `reconcile` mode (`python -m extractor.cli reconcile`) that diffs primary keys between source and warehouse and removes rows no longer present at the source. It is **not** invoked by `scripts/run_pipeline.sh`'s automatic incremental loop — the hourly pipeline run only extracts inserts/updates, so deleted source rows are not pruned from the warehouse until a `backfill` run (which resets and fully reloads each table, naturally dropping anything no longer at the source) or a manual `reconcile` invocation.
+The extractor also supports a `reconcile` mode (`python -m extractor.cli reconcile`) that diffs primary keys between source and warehouse and soft-deletes rows no longer present at the source (it writes them through `meta.apply_staged_batch()` as deletes, so they are kept with `_is_deleted = true`). The incremental run only does this for tables without a usable cursor column (`python_cursor` is null in the contract, for example `m_office` and `m_currency`). With Airflow, the `fbi_python_delete_reconcile` DAG (`airflow/dags/fbi_ingestion.py`) runs `reconcile` daily. Without Airflow, `scripts/run_pipeline.sh`'s incremental loop does not run it, so for tables with a cursor, deleted source rows stay until a `backfill` run or a manual `reconcile` invocation.
 
 ```
 Fineract source (bi_connector_source.m_loan)
@@ -242,7 +242,7 @@ Query issued to source:
                   in-flight transactions at the previous cut.
 
 Extracted rows: ids 11, 12
-  → raw.raw_m_loan: INSERT ... ON CONFLICT (id, tenant_id) DO UPDATE
+  → raw.raw_m_loan via meta.apply_staged_batch(), keyed on (source_id, tenant_id, id)
 ```
 
 ### Extraction Properties
@@ -253,8 +253,8 @@ Extracted rows: ids 11, 12
 | Lookback window | `EXTRACT_LOOKBACK_SECONDS` (default: 600 s) | `extractor/config.py` |
 | Upsert conflict key | `(source_id, tenant_id, id)`, applied through `meta.apply_staged_batch()` | `warehouse/schema/platform.sql` |
 | State table | `meta.extract_watermarks` (source_id, table_name, target → cursor value and last primary key) | `warehouse/schema/platform.sql` |
-| Replica lag guard | Aborts if source replication lag > `REPLICA_LAG_THRESHOLD_SECONDS` (default: 300 s) | `extractor/replica_lag.py` |
-| Delete detection | Not automatic in incremental mode — see "Delete Detection" above | `extractor/cli.py` (`reconcile` mode) |
+| Replica lag guard | Aborts if source replication lag > `REPLICA_LAG_THRESHOLD_SECONDS` (default: 300 s) | `extractor/replica_lag_check.py` |
+| Delete detection | Not part of incremental mode for tables with a cursor; daily `reconcile` via the `fbi_python_delete_reconcile` DAG — see "Delete Detection" above | `extractor/cli.py` (`reconcile` mode) |
 
 ---
 
@@ -269,6 +269,7 @@ PostgreSQL database: analytics
 │     raw.raw_m_loan
 │     raw.raw_m_client
 │     raw.raw_m_office
+│     raw.raw_m_currency
 │     raw.raw_m_product_loan
 │     raw.raw_m_loan_transaction
 │     raw.raw_m_loan_repayment_schedule
@@ -277,6 +278,7 @@ PostgreSQL database: analytics
 │     raw.raw_m_delinquency_bucket
 │     raw.raw_m_delinquency_bucket_mappings
 │     raw.raw_batch_job_execution
+│     raw.raw_batch_job_instance
 │     Columns added by the write path: source_id, tenant_id, _source_lsn, _source_ts,
      _ingested_at, _ingest_engine, _is_deleted
 │
@@ -325,10 +327,16 @@ PostgreSQL database: analytics
 │                                              office_id, product_id, currency_code,
 │                                              client_hash)
 │
-└── schema: meta         (managed by warehouse init scripts)
-      meta.extract_watermarks  (per-source, per-table extraction cursor state)
-      meta.pipeline_state      (run history — status, row counts)
-      meta.user_office_mapping (username → office_id + role_name for RLS)
+└── schema: meta         (managed by warehouse init scripts, see warehouse/schema/platform.sql)
+      Extraction state:  meta.extract_watermarks, meta.pipeline_state, meta.ingestion_progress
+      Sources and flag:  meta.source_registry, meta.ingestion_ownership, meta.ingestion_ownership_audit,
+                         meta.cutover_approval, meta.reconciliation_run
+      CDC bookkeeping:   meta.consumer_offsets, meta.connector_state, meta.replay_ledger, meta.ingestion_audit
+      dbt change log:    meta.entity_change_log, meta.dbt_change_cursor, meta.dbt_mart_cursor, meta.dbt_mart_dirty
+      Alerts:            meta.alert_state, meta.alert_outbox
+      Access and PII:    meta.user_office_mapping (username → office_id + role_name for RLS), meta.pii_hash_key
+      Settings:          meta.platform_settings, meta.table_contract
+      See docs/cdc-ingestion.md for the CDC, feature-flag and alerting tables.
 ```
 
 ### Data Grain Reference
@@ -423,7 +431,7 @@ The extractor container mounts `/var/run/docker.sock` to issue `docker compose e
 
 ---
 
-## 9. Scalable Ingestion: Kafka CDC, Control Plane and Feature Flag
+## 8. Scalable Ingestion: Kafka CDC, Control Plane and Feature Flag
 
 Sections 1 to 3 describe the Python extraction path. The platform has a second ingestion engine that reads each Fineract database's change log instead of polling it. Both engines write through the same warehouse function, so the `raw` rows are identical whichever engine produced them.
 
