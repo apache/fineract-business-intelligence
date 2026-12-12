@@ -360,8 +360,10 @@ When replacing a generation or moving a source between Connect clusters, the rec
 its replication slots until a later run observes the desired connector with matching configuration and a nonempty task set
 in its desired state (`RUNNING`, or `PAUSED` for a paused source). A successful config PUT does not authorize cleanup in the
 same run. Missing, failed, or unobserved replacements remain deferred. The report shows `hold_slot_cleanup` while a
-replacement is pending. Slots belonging to observed connectors are retained; inactive slots whose connectors are gone
-can be removed. The cleanup check runs again when the observed connector set changes or a stale slot remains active.
+replacement is pending and a previous connector is still observed, including on another Connect cluster. Slots belonging
+to observed connectors are retained; inactive slots whose connectors are gone can be removed. Retained connector slots
+do not prevent recording a completed cleanup check. The check runs again when the observed connector set changes,
+when an unprotected stale slot remains active, or at the configured inspection interval.
 Ordinary orphan cleanup for sources no longer desired still follows the configured deletion limit.
 Readiness is a point-in-time observation, not a guarantee that the
 replacement will remain healthy after cleanup.

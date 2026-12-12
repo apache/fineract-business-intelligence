@@ -285,6 +285,12 @@ def cleanup_stale_slots(
     tombstone_interval = int(os.getenv("FBI_TOMBSTONE_RETRY_MINUTES", "30"))
     desired_slots = {d.source_id: d.config.get("slot.name") for d in state.connectors}
     kafka_sources = kafka_owned_sources(conn)
+    desired_locations = {(d.cluster, d.name) for d in state.connectors}
+    retained_sources = {
+        source_id_from_connector(name)
+        for cluster, connectors in observed.items() for name in connectors
+        if (cluster, name) not in desired_locations
+    }
     observed_names = {name for conns in observed.values() for name in conns}
     observed_slots = set()
     for connectors in observed.values():
@@ -309,7 +315,7 @@ def cleanup_stale_slots(
             continue
         if s.capture_generation == 0 and s.source_id not in desired_slots and s.lifecycle_state != "RETIRED":
             continue
-        if s.source_id in protected_sources:
+        if s.source_id in protected_sources and s.source_id in retained_sources:
             actions.append({
                 "kind": "hold_slot_cleanup",
                 "source_id": s.source_id,
@@ -332,7 +338,7 @@ def cleanup_stale_slots(
             continue
         for slot in cleanup.dropped:
             actions.append({"kind": "drop_slot", "name": slot, "source_id": s.source_id})
-        if not cleanup.remaining:
+        if not set(cleanup.remaining) - observed_slots:
             _mark_slot_checked(conn, s.source_id, check_key)
             conn.commit()
         if not tombstone:

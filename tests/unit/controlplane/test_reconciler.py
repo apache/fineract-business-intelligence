@@ -192,7 +192,7 @@ def test_pending_replacement_cleans_orphaned_inactive_slot(fake_registry, contra
     )
 
     assert src.dropped == ["fbi_bank_a_g0", "fbi_bank_a_g1"]
-    assert any(a["kind"] == "hold_slot_cleanup" and a["source_id"] == "bank-a" for a in report.actions)
+    assert not any(a["kind"] == "hold_slot_cleanup" and a["source_id"] == "bank-a" for a in report.actions)
 
 
 def test_active_orphan_slot_is_retried_after_it_becomes_inactive(fake_registry, contract, monkeypatch):
@@ -490,3 +490,36 @@ def test_retire_artifacts_records_unreachable_infrastructure_instead_of_raising(
     result = retire_artifacts(None, source("bank-a"), settings(), {"default": Down({})}, unreachable, wait_seconds=0)
     assert any("connect is down" in e for e in result["errors"])
     assert any("no route" in e for e in result["errors"])
+
+
+@pytest.mark.parametrize("observed_cluster", ["default", "previous"])
+def test_pending_cleanup_marks_only_protected_slots_checked(fake_registry, contract, monkeypatch, observed_cluster):
+    current = source("bank-a", generation=1)
+    fake_registry["sources"] = [current]
+    fake_registry["kafka"] = {"bank-a"}
+    monkeypatch.setattr(reconciler, "_slot_check_due", lambda *args: True)
+    name = "fbi-src-bank-a-g0" if observed_cluster == "default" else "fbi-src-bank-a-g1"
+    slot = "fbi_bank_a_g0" if observed_cluster == "default" else "fbi_bank_a_g1"
+    clients = {"default": FakeConnect({})}
+    clients[observed_cluster] = FakeConnect({name: observed(name)})
+    cfg = CdcSettings(
+        connect_clusters={cluster: f"http://{cluster}:8083" for cluster in clients}, max_creates_per_run=0
+    )
+    src = FakeSource([(slot, False)])
+    conn = FakeConnection(FakeCursor(fetchall_results=[[("bank-a",)]]))
+    report = reconcile(conn, contract, cfg, clients=clients, connect_source=lambda cfg: src)
+    assert src.dropped == []
+    assert any("INSERT INTO meta.slot_check" in sql for sql, _ in conn.cursor().executed)
+    assert any(a["kind"] == "hold_slot_cleanup" for a in report.actions)
+
+
+def test_failed_initial_connector_does_not_report_held_cleanup(fake_registry, contract, monkeypatch):
+    fake_registry["sources"] = [source("bank-a")]
+    fake_registry["kafka"] = {"bank-a"}
+    monkeypatch.setattr(reconciler, "_slot_check_due", lambda *args: True)
+    name = "fbi-src-bank-a-g0"
+    connector = ObservedConnector(name, {}, "FAILED", ("FAILED",))
+    conn = FakeConnection(FakeCursor(fetchall_results=[[("bank-a",)]]))
+    report = reconcile(conn, contract, settings(), clients={"default": FakeConnect({name: connector})},
+                       connect_source=lambda cfg: FakeSource([]))
+    assert not any(a["kind"] == "hold_slot_cleanup" for a in report.actions)
