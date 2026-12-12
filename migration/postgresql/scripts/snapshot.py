@@ -294,8 +294,8 @@ def main():
                    help="source: the MariaDB/MySQL server, target: the PostgreSQL server (settings in .env)")
     p.add_argument("--database", required=True)
     p.add_argument("--out", required=True)
-    p.add_argument("--keys-from", choices=["source", "target"],
-                   help="foreign_keys.tsv: check the other server's foreign keys (see check_foreign_keys.py)")
+    p.add_argument("--keys-from", choices=["target"],
+                   help="foreign_keys.tsv: check PostgreSQL's foreign keys (see check_foreign_keys.py)")
     p.add_argument("--tenant-tables", action="store_true",
                    help="the tenant store database: its settings instead of the balances")
     a = p.parse_args()

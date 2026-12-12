@@ -187,7 +187,9 @@ Agreed on the dev@ thread. The scripts enforce what they can; the rest is the ba
   python3 scripts/check_foreign_keys.py --server source --database fineract_default --keys-from target
   ```
 
-  Each line names the table, the column and the missing parent. Decide with the people who know the data whether
+  Each line names the table, the column and the missing parent. If the parent table itself is only on
+  PostgreSQL, every row with a value in that column is listed: the copy empties that table, so none of them would
+  find a parent. Decide with the people who know the data whether
   to delete those rows or put back their parent rows; the scripts don't change the source. Then run the check
   again.
 

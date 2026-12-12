@@ -85,8 +85,11 @@ source_foreign_keys() {
   # snapshot just taken with --keys-from target (copy_all_tenants.sh), read instead of scanning again.
   local bad rc=0
   if [ -n "${SOURCE_FOREIGN_KEYS_TSV:-}" ]; then
-    bad=$(awk -F'\t' 'NR > 1 && $5 != "0" { printf "FAILED: %s rows of %s (%s) have no row in %s (foreign key %s)\n", $5, $2, $3, $4, $1 }' \
-      "$SOURCE_FOREIGN_KEYS_TSV")
+    # The same lines and file as the check below, so both ways leave a current out/source-foreign-keys.txt.
+    awk -F'\t' 'NR > 1 { keys++ } NR > 1 && $5 != "0" { bad++; printf "FAILED: %s rows of %s (%s) have no row in %s (foreign key %s)\n", $5, $2, $3, $4, $1 }
+      END { printf "%d foreign keys checked, %d with rows that miss their parent\n", keys, bad }' \
+      "$SOURCE_FOREIGN_KEYS_TSV" > "$OUT/source-foreign-keys.txt"
+    bad=$(grep FAILED "$OUT/source-foreign-keys.txt" || true)
   else
     python3 -I scripts/check_foreign_keys.py --server source --database "$DB" --keys-from target \
       > "$OUT/source-foreign-keys.txt" 2>&1 || rc=$?

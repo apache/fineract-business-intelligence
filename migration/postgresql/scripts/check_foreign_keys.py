@@ -66,10 +66,13 @@ ORDER BY 2, 1;
 """
 
 
-def orphan_count_sql(quote, table, parent, columns, parent_columns):
-    """SELECT the number of rows of table whose key (all columns not NULL) has no row in parent."""
+def orphan_count_sql(quote, table, parent, columns, parent_columns, parent_missing=False):
+    """SELECT the number of rows of table whose key (all columns not NULL) has no row in parent. parent_missing:
+    the parent table isn't on this database, so every such row counts."""
     child_cols, parent_cols = columns.split(","), parent_columns.split(",")
     not_null = " AND ".join(f"c.{quote(c)} IS NOT NULL" for c in child_cols)
+    if parent_missing:
+        return f"SELECT COUNT(*) FROM {quote(table)} c WHERE {not_null};"
     match = " AND ".join(f"p.{quote(pc)} = c.{quote(c)}" for c, pc in zip(child_cols, parent_cols, strict=True))
     return (f"SELECT COUNT(*) FROM {quote(table)} c WHERE {not_null} "
             f"AND NOT EXISTS (SELECT 1 FROM {quote(parent)} p WHERE {match});")
@@ -85,11 +88,20 @@ def foreign_keys(db: dbconn.Db) -> list[list[str]]:
 
 
 def on_source(db: dbconn.Db, keys: list[list[str]]) -> list[list[str]]:
-    """The target's keys with table names spelt as on the source (MariaDB's names keep their case, BATCH_*);
-    keys whose table or parent the source doesn't have are left out: nothing to check there."""
+    """The target's keys with table names spelt as on the source (MariaDB's names keep their case, BATCH_*).
+    Keys whose table the source doesn't have are left out: nothing of it is copied. A key whose parent table the
+    source doesn't have is kept and marked (a sixth item, "parent_missing"): the copy empties that table on
+    PostgreSQL, so every row with a key would miss its parent there."""
     names = {t.lower(): t for (t,) in db.rows(SOURCE_TABLES)}
-    return [[n, names[t.lower()], names[p.lower()], c, pc] for n, t, p, c, pc in keys
-            if t.lower() in names and p.lower() in names]
+    keys_on_source = []
+    for n, t, p, c, pc in keys:
+        if t.lower() not in names:
+            continue
+        if p.lower() in names:
+            keys_on_source.append([n, names[t.lower()], names[p.lower()], c, pc])
+        else:
+            keys_on_source.append([n, names[t.lower()], p, c, pc, "parent_missing"])
+    return keys_on_source
 
 
 def orphans(db: dbconn.Db, keys: list[list[str]] | None = None) -> list[list[str]]:
@@ -99,28 +111,29 @@ def orphans(db: dbconn.Db, keys: list[list[str]] | None = None) -> list[list[str
     rows = []
     for i in range(0, len(keys), 50):
         chunk = keys[i:i + 50]
-        counts = db.run("\n".join(orphan_count_sql(db.quote, t, p, c, pc) for _, t, p, c, pc in chunk)).split()
+        counts = db.run("\n".join(orphan_count_sql(db.quote, t, p, c, pc, bool(missing))
+                                   for _, t, p, c, pc, *missing in chunk)).split()
         if len(counts) != len(chunk):
             sys.exit("check_foreign_keys: unexpected number of result rows")
-        for (name, t, parent, c, _), n in zip(chunk, counts, strict=True):
+        for (name, t, parent, c, *_), n in zip(chunk, counts, strict=True):
             rows.append([name, t.lower(), c.lower(), parent.lower(), n])
     return rows
 
 
 def keys_for(db: dbconn.Db, server: str, database: str, keys_from: str | None) -> list[list[str]] | None:
-    """The keys to check on db: None for its own, else the other server's (mapped to the source's names)."""
+    """The keys to check on db: None for its own, else the target's, mapped to the source's names. (Only the
+    target's keys can be checked on the other server: the source's would need the names mapped the other way.)"""
     if keys_from in (None, server):
         return None
-    keys = foreign_keys(dbconn.Db(keys_from, database))
-    return on_source(db, keys) if server == "source" else keys
+    return on_source(db, foreign_keys(dbconn.Db(keys_from, database)))
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--server", choices=["source", "target"], required=True)
     p.add_argument("--database", required=True)
-    p.add_argument("--keys-from", choices=["source", "target"],
-                   help="whose foreign keys to check (default: the --server's own)")
+    p.add_argument("--keys-from", choices=["target"],
+                   help="check PostgreSQL's foreign keys (default: the --server's own)")
     a = p.parse_args()
     db = dbconn.Db(a.server, a.database)
     rows = orphans(db, keys_for(db, a.server, a.database, a.keys_from))
