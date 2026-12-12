@@ -117,11 +117,11 @@ def test_plan_creates_updates_restarts_and_deletes():
     assert deferred == []
 
 
-def test_settings_that_are_no_longer_desired_count_as_drift():
+def test_server_added_settings_do_not_count_as_drift():
     name = connector_name("s1", 0)
     observed = {"default": {name: _observed(name, config={"a": "1", "producer.override.acks": "all", "name": name})}}
     actions, _ = plan_actions([_desired(1)], observed, settings())
-    assert [(a.kind, a.name) for a in actions] == [(ActionKind.UPDATE, name)]
+    assert actions == []
     clean = {"default": {name: _observed(name, config={"a": "1", "name": name})}}
     assert plan_actions([_desired(1)], clean, settings())[0] == []
 
@@ -147,6 +147,54 @@ def test_orphan_deletion_can_be_disabled():
     observed = {"default": {connector_name("gone", 0): _observed(connector_name("gone", 0))}}
     actions, _ = plan_actions([], observed, settings(delete_orphans=False))
     assert actions == []
+
+
+@pytest.mark.parametrize("max_creates", [0, 5])
+def test_replacement_absent_keeps_the_previous_generation(max_creates):
+    old, new = connector_name("s1", 0), connector_name("s1", 1)
+    desired = [DesiredConnector("s1", new, "default", {"a": "1"})]
+    observed = {"default": {old: _observed(old)}}
+
+    actions, deferred = plan_actions(desired, observed, settings(max_creates_per_run=max_creates))
+
+    assert not any(a.kind is ActionKind.DELETE for a in actions)
+    assert old in deferred
+    assert any(a.kind is ActionKind.CREATE for a in actions) == bool(max_creates)
+
+
+@pytest.mark.parametrize(
+    "state,tasks,config,paused,ready",
+    [
+        ("RUNNING", ("RUNNING",), {"a": "1"}, False, True),
+        ("RUNNING", ("FAILED",), {"a": "1"}, False, False),
+        ("RUNNING", (), {"a": "1"}, False, False),
+        ("FAILED", ("RUNNING",), {"a": "1"}, False, False),
+        ("RUNNING", ("RUNNING",), {"a": "stale"}, False, False),
+        ("RUNNING", ("RUNNING",), {"a": "1", "stale": "value"}, False, True),
+        ("RUNNING", ("RUNNING",), {"a": "1"}, True, False),
+        ("PAUSED", ("PAUSED",), {"a": "1"}, True, True),
+    ],
+)
+def test_replacement_readiness_controls_previous_generation_deletion(state, tasks, config, paused, ready):
+    old, new = connector_name("s1", 0), connector_name("s1", 1)
+    desired = [DesiredConnector("s1", new, "default", {"a": "1"}, paused=paused)]
+    observed = {"default": {old: _observed(old), new: _observed(new, state, tasks, config)}}
+
+    actions, deferred = plan_actions(desired, observed, settings())
+
+    assert any(a.kind is ActionKind.DELETE and a.name == old for a in actions) is ready
+    assert (old in deferred) is not ready
+
+
+def test_unobserved_replacement_cluster_keeps_the_old_connector():
+    name = connector_name("s1", 0)
+    desired = [DesiredConnector("s1", name, "replacement", {"a": "1"})]
+    observed = {"default": {name: _observed(name)}}
+
+    actions, deferred = plan_actions(desired, observed, settings())
+
+    assert actions == []
+    assert name in deferred
 
 
 @pytest.mark.parametrize("name,expected", [

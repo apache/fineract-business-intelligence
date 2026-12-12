@@ -356,6 +356,18 @@ $rep.actions | Format-Table kind, name
 
 *Reconcile* means: compare what should exist (the registry) with what exists (Kafka Connect) and fix the difference. Expect `create fbi-src-cdc-src-004-g0`. The `g0` is the **capture generation**: it increases each time a source is re-created, so a new connector never reuses a deleted connector's saved log position.
 
+When replacing a generation or moving a source between Connect clusters, the reconciler retains the previous connector and
+its replication slots until a later run observes the desired connector with matching configuration and a nonempty task set
+in its desired state (`RUNNING`, or `PAUSED` for a paused source). A successful config PUT does not authorize cleanup in the
+same run. Missing, failed, or unobserved replacements remain deferred. The report shows `hold_slot_cleanup` while a
+replacement is pending and a previous connector is still observed, including on another Connect cluster. Slots belonging
+to observed connectors are retained; inactive slots whose connectors are gone can be removed. Retained connector slots
+do not prevent recording a completed cleanup check. The check runs again when the observed connector set changes,
+when an unprotected stale slot remains active, or at the configured inspection interval.
+Ordinary orphan cleanup for sources no longer desired still follows the configured deletion limit.
+Readiness is a point-in-time observation, not a guarantee that the
+replacement will remain healthy after cleanup.
+
 **Step 4. Confirm it works. Look at the task, not only the connector.**
 
 ```powershell
@@ -661,7 +673,7 @@ Everything is configured through environment variables (see `.env.example` for t
 | Sink health | When the sink reports unhealthy | `SINK_HEALTH_STUCK_MS` (default 300000) | `/health` fails when batches have kept failing for longer than this |
 | Offset gap | A stored offset older than the log start | `SINK_ALLOW_OFFSET_RESET` (default false) | The sink stops with an error instead of silently skipping events whose topic retention expired |
 | Dead-letter size | Largest value copied into the dead-letter topic | `SINK_DLT_MAX_BYTES` | Larger events are recorded with metadata only (`fbi.dlt.value_omitted`) |
-| Slot cleanup | How often a source's replication slots are inspected | `FBI_SLOT_CLEANUP_INTERVAL_MINUTES` (default 1440), `FBI_TOMBSTONE_RETRY_MINUTES` (default 30) | A source is inspected only when its capture generation, owner or lifecycle state changed since the last check, or once per interval as a safety net. A retired tombstone is retried on the shorter interval, a failed attempt counts as a check, and the row is removed only when no slot of the source is left (active or not) and every Connect cluster was observed |
+| Slot cleanup | How often a source's replication slots are inspected | `FBI_SLOT_CLEANUP_INTERVAL_MINUTES` (default 1440), `FBI_TOMBSTONE_RETRY_MINUTES` (default 30) | A source is inspected only when its capture generation, owner or lifecycle state changed since the last check, or once per interval as a safety net. Cleanup waits while a desired replacement is not ready. A retired tombstone is retried on the shorter interval, a failed attempt counts as a check, and the row is removed only when no slot of the source is left (active or not) and every Connect cluster was observed |
 | Source connections | Connect and statement limits for source databases | `FBI_SOURCE_CONNECT_TIMEOUT_SECONDS` (default 10), `FBI_SOURCE_STATEMENT_TIMEOUT_SECONDS` (default 1800) | The connect timeout covers only connecting; long pages and reconcile buckets are bounded by the server-side `statement_timeout`, and TCP keepalive detects dead peers |
 | Quarantine breaker | How many rejected rows one batch may dead-letter | `SINK_QUARANTINE_MAX_ROWS` (default 100), `SINK_QUARANTINE_MAX_RATIO` (default 0.1) | Above the limit the error is treated as systemic: dead-lettering stops, the batch is retried and `/health` turns red. The sink also refuses to start when its contract differs from `meta.table_contract` |
 | Change-log locks | How long partition maintenance waits for a lock | `change_log_lock_timeout_ms` in `meta.platform_settings` (default 2000) | Partitions are created with `ATTACH` (no lock that blocks inserts) and dropped one per transaction; a busy partition is left for the next run |
@@ -961,6 +973,7 @@ docker exec fineract-bi-fineract-db psql -U root -d postgres -c "DROP DATABASE f
 | `docker ... error during connect ... dockerDesktopLinuxEngine` | Docker Desktop is not running. Start it and wait. |
 | Connector `RUNNING` but task `FAILED`: "position no longer available on the server" | Kafka Connect kept a deleted connector's saved log position and a re-created database does not have it. Use a new source id, or add a generation floor row for the id. `retire-source` prevents this. |
 | CDC warehouse count stays 0 | Check the connector **task**, that the slot is `active`, that you registered the source and waited about 8 s before `reconcile-connectors`, and the dead-letter topic. |
+| `hold_slot_cleanup` persists | Check the replacement connector and every task through the Connect status API, its managed configuration, and the reported reason. Fix failed tasks or an unreachable cluster, then rerun `reconcile-connectors`. Monitor inactive replication slots and WAL retained on the source. |
 | Dead letters `UNKNOWN_SOURCE` | Events arrived before the sink knew the source. Register the source and ownership in the warehouse, then replay using `dlt-replay` (`--reason=UNKNOWN_SOURCE --source=<source-id>`). |
 | `reconcile-source` `FAILED` on tables with rows | The warehouse is missing data (see above), or the source changed in the last few seconds. |
 | dbt tests fail for a removed source (`assert_no_orphan_sources_in_marts`) | Orphaned derived rows. Run `retire-source --source-id <id>`, then `dbt build`. |
