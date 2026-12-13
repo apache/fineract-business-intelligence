@@ -40,6 +40,7 @@ class ReconciliationResult:
     missing_right: int = 0
     sample_keys: list = field(default_factory=list)
     details: dict = field(default_factory=dict)
+    repair_keys: list[int] = field(default_factory=list)
 
     @property
     def discrepancies(self) -> int:
@@ -142,9 +143,10 @@ def _source_columns(source_conn, schema: str, table: str) -> set[str]:
     return {r[0] for r in cursor.fetchall()}
 
 
-def comparable_columns(contract: TableContract) -> tuple:
-    exclude = os.getenv("FBI_EXCLUDE_PII", "true").strip().lower() in ("1", "true", "yes", "on")
-    return tuple(c for c in contract.business_columns if not (exclude and c.pii))
+def comparable_columns(contract: TableContract, exclude_pii: bool | None = None) -> tuple:
+    if exclude_pii is None:
+        exclude_pii = os.getenv("FBI_EXCLUDE_PII", "true").strip().lower() in ("1", "true", "yes", "on")
+    return tuple(c for c in contract.business_columns if not (exclude_pii and c.pii))
 
 
 def source_row_expression(contract: TableContract, available: set[str]) -> str:
@@ -155,8 +157,8 @@ def source_row_expression(contract: TableContract, available: set[str]) -> str:
     return "ROW(" + ", ".join(parts) + ")::text"
 
 
-def warehouse_row_expression(contract: TableContract) -> str:
-    parts = [f"CAST({quote_ident(c.name)} AS {c.type})" for c in comparable_columns(contract)]
+def warehouse_row_expression(contract: TableContract, exclude_pii: bool | None = None) -> str:
+    parts = [f"CAST({quote_ident(c.name)} AS {c.type})" for c in comparable_columns(contract, exclude_pii)]
     return "ROW(" + ", ".join(parts) + ")::text"
 
 
@@ -172,6 +174,13 @@ def _bucket_rows(conn, sql: str, params: tuple) -> dict[int, int]:
     return {int(k): int(h) for k, h in cursor.fetchall()}
 
 
+@dataclass(frozen=True)
+class RepairScope:
+    tenant_id: str
+    key_limit: int
+    exclude_pii: bool
+
+
 def source_vs_warehouse(
     source_conn,
     warehouse_conn,
@@ -182,18 +191,31 @@ def source_vs_warehouse(
     max_drilldown_buckets: int = 50,
     keys_only: bool = False,
     warehouse_schema: str = "raw",
+    repair: RepairScope | None = None,
 ) -> ReconciliationResult:
+    if bucket_size < 1 or (repair and (keys_only or repair.key_limit < 1)):
+        raise ValueError("Reconciliation requires a positive bucket size and repair requires a positive key limit")
     for c in (source_conn, warehouse_conn):
         c.cursor().execute("SET TIME ZONE 'UTC'")
     pk = quote_ident(contract.primary_key)
-    available = _source_columns(source_conn, source_schema, contract.table_name)
-    src_expr = "0" if keys_only else f"hashtextextended({source_row_expression(contract, available)}, 0)"
-    wh_expr = "0" if keys_only else f"hashtextextended({warehouse_row_expression(contract)}, 0)"
+    if keys_only:
+        src_expr = wh_expr = "0"
+    else:
+        wh_row = warehouse_row_expression(contract, repair.exclude_pii if repair else None)
+        src_row = wh_row if repair else source_row_expression(
+            contract, _source_columns(source_conn, source_schema, contract.table_name)
+        )
+        src_expr = f"hashtextextended({src_row}, 0)"
+        wh_expr = f"hashtextextended({wh_row}, 0)"
     src_from = f"{quote_ident(source_schema)}.{quote_ident(contract.table_name)}"
     if warehouse_schema not in ("raw", "raw_shadow"):
         raise ValueError("warehouse_schema must be raw or raw_shadow")
     wh_from = f"{warehouse_schema}.{quote_ident(contract.raw_table)}"
     wh_where = "source_id = %s AND NOT _is_deleted"
+    wh_params = (source_id,)
+    if repair:
+        wh_where += " AND tenant_id = %s"
+        wh_params += (repair.tenant_id,)
 
     src_buckets = _bucket_aggregates(
         source_conn,
@@ -203,7 +225,7 @@ def source_vs_warehouse(
     wh_buckets = _bucket_aggregates(
         warehouse_conn,
         f"SELECT {pk} / %s, COUNT(*), COALESCE(SUM({wh_expr}::numeric), 0) FROM {wh_from} WHERE {wh_where} GROUP BY 1",
-        (bucket_size, source_id),
+        (bucket_size, *wh_params),
     )
     warehouse_conn.commit()
     mismatched_buckets = sorted(
@@ -223,22 +245,37 @@ def source_vs_warehouse(
     )
     missing_in_wh: list[int] = []
     missing_in_src: list[int] = []
-    for b in mismatched_buckets[:max_drilldown_buckets]:
-        lo, hi = b * bucket_size, (b + 1) * bucket_size
+    buckets = mismatched_buckets[:max_drilldown_buckets]
+    if repair:
+        buckets = [b for b in mismatched_buckets if b in src_buckets]
+    for b in buckets:
+        lo = max(-(2**63), b * bucket_size - (bucket_size - 1 if b <= 0 else 0))
+        hi = min(2**63 - 1, b * bucket_size + (bucket_size - 1 if b >= 0 else 0))
         src_rows = _bucket_rows(
-            source_conn, f"SELECT {pk}, {src_expr} FROM {src_from} WHERE {pk} >= %s AND {pk} < %s", (lo, hi)
+            source_conn, f"SELECT {pk}, {src_expr} FROM {src_from} WHERE {pk} BETWEEN %s AND %s", (lo, hi)
         )
         wh_rows = _bucket_rows(
             warehouse_conn,
-            f"SELECT {pk}, {wh_expr} FROM {wh_from} WHERE {wh_where} AND {pk} >= %s AND {pk} < %s",
-            (source_id, lo, hi),
+            f"SELECT {pk}, {wh_expr} FROM {wh_from} WHERE {wh_where} AND {pk} BETWEEN %s AND %s",
+            (*wh_params, lo, hi),
         )
-        missing_in_wh.extend(sorted(set(src_rows) - set(wh_rows)))
+        missing = set(src_rows) - set(wh_rows)
+        differing = {k for k in src_rows.keys() & wh_rows.keys() if src_rows[k] != wh_rows[k]}
+        if repair:
+            remaining = repair.key_limit - len(result.repair_keys)
+            candidates = missing | differing
+            result.repair_keys.extend(sorted(candidates)[:remaining])
+            if len(candidates) > remaining:
+                result.details["drilldown_truncated"] = True
+                break
+            continue
+        missing_in_wh.extend(sorted(missing))
         missing_in_src.extend(sorted(set(wh_rows) - set(src_rows)))
-        differing = sorted(k for k in set(src_rows) & set(wh_rows) if src_rows[k] != wh_rows[k])
         result.mismatched_rows += len(differing)
-        result.sample_keys.extend(differing[: max(0, 20 - len(result.sample_keys))])
+        result.sample_keys.extend(sorted(differing)[: max(0, 20 - len(result.sample_keys))])
     warehouse_conn.commit()
+    if repair:
+        return result
     result.missing_left = len(missing_in_wh)
     result.missing_right = len(missing_in_src)
     result.details["missing_in_warehouse_sample"] = missing_in_wh[:20]

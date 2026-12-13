@@ -270,6 +270,19 @@ python -m extractor.cli reconcile
 
 Sources owned by Kafka show `skipped`; the Python engine only touches tables it owns (section 7).
 
+For missed inserts or updates, run an on-demand value comparison and repair:
+
+```sh
+python -m extractor.cli repair --source-id default --table m_loan_repayment_schedule
+```
+
+Repair compares a registered source with each Python-owned target and re-reads missing or mismatched rows by primary key.
+It applies those rows through the shared warehouse write path and preserves the extraction watermark. This works
+when the source modification timestamp is null or unchanged. Existing delete detection runs separately with
+`reconcile`. The comparison scans both sides before writing and follows the extractor's personal-data settings.
+Each table and target repairs up to `RECONCILE_REPAIR_LIMIT` keys per run (default 5000); a truncated run reports
+`partial` and can be run again to process the remaining rows.
+
 **Check what landed**
 
 ```powershell
