@@ -29,7 +29,8 @@ public class OwnershipSnapshotTest {
             Map.of(
                     OwnershipSnapshot.key("s1", "m_loan"), new OwnershipSnapshot.Entry("KAFKA", null, "STEADY", 4),
                     OwnershipSnapshot.key("s1", "m_client"), new OwnershipSnapshot.Entry("PYTHON", "KAFKA", "SHADOWING", 9),
-                    OwnershipSnapshot.key("s1", "m_office"), new OwnershipSnapshot.Entry("KAFKA", null, "PAUSED", 2)),
+                    OwnershipSnapshot.key("s1", "m_office"), new OwnershipSnapshot.Entry("KAFKA", null, "PAUSED", 2),
+                    OwnershipSnapshot.key("s1", "m_staff"), new OwnershipSnapshot.Entry("PYTHON", null, "PAUSED", 7)),
             Map.of("s1", new OwnershipSnapshot.SourceMeta("tenant-1", 3), "s2", new OwnershipSnapshot.SourceMeta("t2", 0)),
             1L);
 
@@ -54,6 +55,13 @@ public class OwnershipSnapshotTest {
     @Test
     public void pausedOwnershipHoldsInsteadOfDropping() {
         assertThat(snapshot.route("s1", "m_office").target()).isEqualTo(Route.Target.HOLD);
+    }
+
+    @Test
+    public void pausedPythonTableIsSkippedWithItsEpoch() {
+        Route r = snapshot.route("s1", "m_staff");
+        assertThat(r.target()).isEqualTo(Route.Target.SKIP);
+        assertThat(r.epoch()).isEqualTo(7);
     }
 
     @Test
