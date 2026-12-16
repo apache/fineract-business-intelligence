@@ -14,8 +14,13 @@
 -- limitations under the License.
 
 {% set username = (current_username() or '') | replace("'", "''") %}
-select *
+select m.*, p.currency_decimal_places
 from analytics.mart_portfolio_health m
+left join analytics.dim_loan_product_currency p
+    on m.source_id = p.source_id
+    and m.tenant_id = p.tenant_id
+    and m.product_id = p.product_id
+    and m.currency_code = p.currency_code
 where '{{ username }}' != ''
 and (
     meta.is_admin_user('{{ username }}')

@@ -93,6 +93,25 @@ models:
           - not_null
           - unique
 
+  - name: dim_loan_product_currency
+    description: Currency display precision for a loan product in its source and tenant.
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns: [source_id, tenant_id, product_id]
+    columns:
+      - name: source_id
+        description: Identifier of the source instance.
+      - name: tenant_id
+        description: Identifier of the source tenant.
+      - name: product_id
+        description: Loan product identifier within the source and tenant.
+      - name: currency_code
+        description: Currency code configured on the loan product.
+      - name: currency_decimal_places
+        description: >
+          Decimal places from currency metadata or the product. Null when neither
+          provides precision or the currency metadata disagrees.
+
   - name: fact_loan_snapshot
     description: >
       Daily grain fact table capturing each active loan's delinquency
