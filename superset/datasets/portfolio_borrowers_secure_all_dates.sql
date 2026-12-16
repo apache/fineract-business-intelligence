@@ -1,0 +1,36 @@
+-- Licensed to the Apache Software Foundation (ASF) under one or more
+-- contributor license agreements. See the NOTICE file distributed with
+-- this work for additional information regarding copyright ownership.
+-- The ASF licenses this file to You under the Apache License, Version 2.0
+-- (the "License"); you may not use this file except in compliance with
+-- the License. You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+{% set username = (current_username() or '') | replace("'", "''") %}
+select
+    f.snapshot_date,
+    f.source_id,
+    f.tenant_id,
+    f.office_id,
+    f.product_id,
+    f.currency_code,
+    f.loan_id,
+    f.client_hash
+from analytics.fact_loan_snapshot f
+where '{{ username }}' != ''
+and (
+    meta.is_admin_user('{{ username }}')
+    or exists (
+        select 1
+        from meta.user_scope('{{ username }}') scope
+        where scope.source_id = f.source_id
+          and (scope.office_id is null or scope.office_id = f.office_id)
+    )
+)

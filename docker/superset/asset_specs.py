@@ -129,6 +129,17 @@ DELINQUENCY_COLUMNS: list[dict] = [
     {"name": "average_loan_outstanding",  "type": "NUMERIC"},
 ]
 
+PORTFOLIO_BORROWER_COLUMNS: list[dict] = [
+    {"name": "snapshot_date", "type": "DATE",   "is_dttm": True},
+    {"name": "source_id",     "type": "TEXT"},
+    {"name": "tenant_id",     "type": "TEXT"},
+    {"name": "office_id",     "type": "BIGINT"},
+    {"name": "product_id",    "type": "BIGINT"},
+    {"name": "currency_code", "type": "TEXT"},
+    {"name": "loan_id",       "type": "BIGINT"},
+    {"name": "client_hash",   "type": "TEXT"},
+]
+
 PORTFOLIO_COLUMNS: list[dict] = [
     {"name": "snapshot_date",                   "type": "DATE",    "is_dttm": True},
     {"name": "source_id",                       "type": "TEXT"},

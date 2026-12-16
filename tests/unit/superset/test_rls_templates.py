@@ -25,6 +25,8 @@ DATASET_DIR = Path(__file__).resolve().parent.parent.parent.parent / "superset" 
 DATASET_FILES = [
     "delinquency_par_secure_all_dates.sql",
     "delinquency_par_secure_latest.sql",
+    "portfolio_borrowers_secure_all_dates.sql",
+    "portfolio_borrowers_secure_latest.sql",
     "portfolio_health_secure_all_dates.sql",
     "portfolio_health_secure_latest.sql",
     "repayment_behavior_secure_all_dates.sql",
