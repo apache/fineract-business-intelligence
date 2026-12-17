@@ -47,6 +47,7 @@ class ExtractSettings:
     default_engine: str = "PYTHON"
     writer_id: str = "python"
     exclude_pii: bool = True
+    reconcile_repair_limit: int = 5000
 
     @classmethod
     def from_env(cls) -> ExtractSettings:
@@ -64,6 +65,7 @@ class ExtractSettings:
             default_engine=engine,
             writer_id=os.getenv("EXTRACT_WRITER_ID", f"python-{socket.gethostname()}"),
             exclude_pii=_bool("FBI_EXCLUDE_PII", True),
+            reconcile_repair_limit=int(os.getenv("RECONCILE_REPAIR_LIMIT", "5000")),
         )
 
 

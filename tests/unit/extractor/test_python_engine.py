@@ -25,6 +25,7 @@ import pytest
 from freezegun import freeze_time
 
 from controlplane.ownership import CutoverState, Engine, Ownership
+from controlplane.reconcile import ReconciliationResult
 from extractor.config import EnvSourceBootstrap, ExtractSettings
 from extractor.extractor import (
     Assignment,
@@ -348,3 +349,21 @@ def test_excluded_pii_columns_are_marked_unavailable_like_the_kafka_engine(sourc
 def test_csv_lists_become_postgres_array_literals():
     assert csv_field(["date_of_birth"]) == '"{""date_of_birth""}"'
     assert csv_field(["a", 'b"c']) == '"{""a"",""b\\""c""}"'
+
+
+def test_repair_skips_keys_that_disappear_after_comparison(source_record, contract, extract_settings, monkeypatch):
+    from extractor import extractor as engine
+
+    table = contract.table("m_delinquency_bucket")
+    result = ReconciliationResult(source_record.source_id, table.table_name, "source_vs_warehouse", repair_keys=[1, 2])
+    monkeypatch.setattr(engine, "source_vs_warehouse", lambda *args, **kwargs: result)
+    src = FakeConnection(FakeCursor(fetchall_results=[[]]))
+    wh = FakeConnection()
+    extractor = SourceExtractor(source_record, None, extract_settings, contract)
+    out = TableOutcome(table.table_name, "prod")
+
+    extractor._repair_rows(src, wh, Assignment(table, "prod", 1), out)
+
+    assert out.status == "partial" and "missing_on_read=2" in out.detail
+    assert out.rows_applied == out.rows_deleted == 0
+    assert wh.cursor().executed == []
