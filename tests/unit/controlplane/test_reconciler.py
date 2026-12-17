@@ -235,7 +235,6 @@ def test_replacement_readiness_ignores_unmanaged_observed_keys(fake_registry, co
     report = reconcile(conn, contract, settings(), clients={"default": connect}, connect_source=lambda cfg: src)
 
     assert connect.deleted == [old]
-    assert not any(action[0] == "update" for action in connect.executed)
     assert src.dropped == ["fbi_bank_a_g0"]
     assert report.errors == []
 

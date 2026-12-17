@@ -247,7 +247,8 @@ def plan_actions(
                 actions.append(ConnectorAction(ActionKind.PAUSE, d.name, d.cluster, d.source_id))
             continue
         drift = {k: v for k, v in d.config.items() if obs.config.get(k) != v}
-        if drift:
+        stale = set(obs.config) - set(d.config) - {"name"}
+        if drift or stale:
             actions.append(ConnectorAction(ActionKind.UPDATE, d.name, d.cluster, d.source_id, d.config))
         if d.paused and obs.state != "PAUSED":
             actions.append(ConnectorAction(ActionKind.PAUSE, d.name, d.cluster, d.source_id))

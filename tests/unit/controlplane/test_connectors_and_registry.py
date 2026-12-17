@@ -117,11 +117,11 @@ def test_plan_creates_updates_restarts_and_deletes():
     assert deferred == []
 
 
-def test_server_added_settings_do_not_count_as_drift():
+def test_settings_that_are_no_longer_desired_count_as_drift():
     name = connector_name("s1", 0)
     observed = {"default": {name: _observed(name, config={"a": "1", "producer.override.acks": "all", "name": name})}}
     actions, _ = plan_actions([_desired(1)], observed, settings())
-    assert actions == []
+    assert [(a.kind, a.name) for a in actions] == [(ActionKind.UPDATE, name)]
     clean = {"default": {name: _observed(name, config={"a": "1", "name": name})}}
     assert plan_actions([_desired(1)], clean, settings())[0] == []
 
