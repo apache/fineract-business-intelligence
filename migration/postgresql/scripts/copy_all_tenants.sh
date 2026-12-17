@@ -44,8 +44,9 @@ for db in $databases; do
   echo "== tenant database $db"
   # Again for each tenant, right before its copy: a node started meanwhile would change it.
   DB=$db fineract_on_mariadb_stopped
-  $S --server source --database "$db" --out "$out/before" > /dev/null
-  if DB=$db ./scripts/copy_with_seatunnel.sh | sed 's/^/   /' \
+  # Its foreign_keys.tsv (checked against PostgreSQL's keys) is the copy's pre-flight: one scan, not two.
+  $S --server source --database "$db" --out "$out/before" --keys-from target > /dev/null
+  if DB=$db SOURCE_FOREIGN_KEYS_TSV=$out/before/foreign_keys.tsv ./scripts/copy_with_seatunnel.sh | sed 's/^/   /' \
      && $S --server target --database "$db" --out "$out/after" > /dev/null \
      && python3 -I scripts/compare.py "$out/before" "$out/after" --report "$out/reconciliation.md" | sed 's/^/   /'; then
     :

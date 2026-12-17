@@ -219,9 +219,9 @@ def test_whole_row_values_have_the_same_text_on_both_engines(engine, column_type
     assert expected in snapshot.row_value(FakeSnapshotDb(engine, []), "v", column_type)
 
 
-def test_whole_row_checksum_refuses_an_unknown_column_type():
+def test_whole_row_checksum_refuses_an_unknown_column_type_by_name():
     db = FakeSnapshotDb("postgres", [["t", "v", "double precision"]])
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit, match="table t: column v has type double precision"):
         snapshot.content_sums(db, "'public'", {"t"}, set())
 
 
@@ -238,6 +238,96 @@ def test_orphan_count_skips_keys_with_a_null_and_matches_every_column():
     assert sql == ('SELECT COUNT(*) FROM "m_loan" c WHERE c."client_id" IS NOT NULL AND c."office_id" IS NOT NULL '
                    'AND NOT EXISTS (SELECT 1 FROM "m_client" p WHERE p."id" = c."client_id" '
                    'AND p."office_id" = c."office_id");')
+
+
+class FakeSourceTables:
+    """A MariaDB source whose table names keep their case."""
+    engine = "mariadb"
+
+    def rows(self, sql):
+        assert sql == check_foreign_keys.SOURCE_TABLES
+        return [["BATCH_JOB_EXECUTION"], ["BATCH_JOB_INSTANCE"], ["m_loan"], ["m_client"]]
+
+
+def test_target_keys_are_checked_on_the_source_under_its_own_table_names():
+    keys = [["fk_job", "batch_job_execution", "batch_job_instance", "job_instance_id", "job_instance_id"],
+            ["fk_client", "m_loan", "m_client", "client_id", "id"],
+            ["fk_new", "m_loan", "m_only_on_postgresql", "x_id", "id"]]
+    assert check_foreign_keys.on_source(FakeSourceTables(), keys) == [
+        ["fk_job", "BATCH_JOB_EXECUTION", "BATCH_JOB_INSTANCE", "job_instance_id", "job_instance_id"],
+        ["fk_client", "m_loan", "m_client", "client_id", "id"],
+        ["fk_new", "m_loan", "m_only_on_postgresql", "x_id", "id", "parent_missing"]]
+
+
+def test_keys_of_a_table_the_source_does_not_have_are_left_out():
+    keys = [["fk_pg", "m_only_on_postgresql", "m_client", "client_id", "id"]]
+    assert check_foreign_keys.on_source(FakeSourceTables(), keys) == []
+
+
+def test_every_row_with_a_key_misses_its_parent_when_the_parent_table_is_not_on_the_source():
+    sql = check_foreign_keys.orphan_count_sql(lambda n: f"`{n}`", "m_loan", "m_only_on_postgresql", "x_id", "id",
+                                              parent_missing=True)
+    assert sql == "SELECT COUNT(*) FROM `m_loan` c WHERE c.`x_id` IS NOT NULL;"
+
+
+class FakeCountingDb:
+    """Answers each COUNT(*) with 2, and keeps the SQL."""
+    quote = staticmethod(lambda n: f"`{n}`")
+
+    def run(self, sql):
+        self.sql = sql
+        return "\n".join("2" for _ in sql.splitlines())
+
+
+def test_orphans_reports_a_missing_parent_table_under_its_postgresql_name():
+    db = FakeCountingDb()
+    rows = check_foreign_keys.orphans(db, [["fk_new", "m_loan", "m_only_on_postgresql", "x_id", "id",
+                                            "parent_missing"]])
+    assert rows == [["fk_new", "m_loan", "x_id", "m_only_on_postgresql", "2"]]
+    assert "NOT EXISTS" not in db.sql
+
+
+@pytest.mark.parametrize("script", ["check_foreign_keys.py", "snapshot.py"])
+def test_only_postgresql_keys_can_be_checked_on_the_other_server(script):
+    r = subprocess.run([sys.executable, "-I", str(SCRIPTS / script), "--server", "target", "--database", "x",
+                        "--out", "x", "--keys-from", "source"], capture_output=True, text=True)
+    assert r.returncode == 2 and "invalid choice: 'source'" in r.stderr
+
+
+def source_foreign_keys(tmp_path, env="", check="sys.exit(0)"):
+    """Run lib.sh's source_foreign_keys with a stand-in check_foreign_keys.py."""
+    shutil.copy(SCRIPTS / "lib.sh", tmp_path / "lib.sh")
+    (tmp_path / "scripts").mkdir(exist_ok=True)
+    (tmp_path / "scripts" / "check_foreign_keys.py").write_text(f"import sys\n{check}\n")
+    script = f"set -euo pipefail\n. ./lib.sh\nDB=fineract_default; OUT=.; {env} source_foreign_keys\necho passed\n"
+    return subprocess.run(["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True)
+
+
+def test_preflight_stops_on_orphans_listed_by_the_check(tmp_path):
+    r = source_foreign_keys(tmp_path, check="print('FAILED: 1 rows of m_loan (client_id) have no row in m_client "
+                                             "(foreign key fk_client)'); sys.exit(1)")
+    assert r.returncode == 1 and "1 rows of m_loan (client_id)" in r.stderr and "README" in r.stderr
+
+
+def test_preflight_stops_when_the_check_itself_fails(tmp_path):
+    r = source_foreign_keys(tmp_path, check="sys.exit('cannot connect to the source')")
+    assert r.returncode == 1 and "didn't run" in r.stderr and "cannot connect" in r.stderr
+
+
+def test_preflight_reads_the_before_snapshot_instead_of_scanning(tmp_path):
+    header = "constraint\ttable\tcolumns\tparent_table\trows_without_parent\n"
+    (tmp_path / "clean.tsv").write_text(header + "fk_client\tm_loan\tclient_id\tm_client\t0\n")
+    (tmp_path / "bad.tsv").write_text(header + "fk_client\tm_loan\tclient_id\tm_client\t3\n")
+    scan = "sys.exit('scanned again')"
+    ok = source_foreign_keys(tmp_path, "SOURCE_FOREIGN_KEYS_TSV=clean.tsv", scan)
+    assert ok.returncode == 0 and ok.stdout.strip() == "passed"
+    assert (tmp_path / "source-foreign-keys.txt").read_text() == (
+        "1 foreign keys checked, 0 with rows that miss their parent\n")
+    bad = source_foreign_keys(tmp_path, "SOURCE_FOREIGN_KEYS_TSV=bad.tsv", scan)
+    assert bad.returncode == 1 and "3 rows of m_loan (client_id) have no row in m_client" in bad.stderr
+    assert (tmp_path / "source-foreign-keys.txt").read_text() == (
+        "FAILED: 3 rows of m_loan (client_id) have no row in m_client (foreign key fk_client)\n"
+        "1 foreign keys checked, 1 with rows that miss their parent\n")
 
 
 class FakeChangelogDb:
