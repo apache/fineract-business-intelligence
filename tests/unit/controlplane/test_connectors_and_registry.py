@@ -76,6 +76,35 @@ def test_label_identifiers_are_validated_before_reaching_source_sql(source_recor
         build_connector_config(rec, contract, settings())
 
 
+@pytest.mark.parametrize("label, schema", [("public.FBI_Heartbeat", "public"), ("fbi_heartbeat", "tenant")])
+def test_heartbeat_table_is_captured_and_routed_to_the_heartbeats_topic(source_record, contract, label, schema):
+    source_record = SourceRecord(**{**source_record.__dict__, "db_schema": "tenant"})
+    base = build_connector_config(source_record, contract, settings())
+    rec = SourceRecord(**{**source_record.__dict__, "labels": {"heartbeat_table": label}})
+    cfg = build_connector_config(rec, contract, settings())
+    assert cfg["heartbeat.action.query"].startswith(f"INSERT INTO {schema}.fbi_heartbeat (id, ts)")
+    # Captured, so the action query's write moves the slot, and filtered mode keeps it in the publication.
+    assert cfg["table.include.list"] == base["table.include.list"] + f",{schema}.fbi_heartbeat"
+    assert cfg["column.include.list"] == base["column.include.list"] + rf",{schema}\.fbi_heartbeat\.id"
+    # Routed after the table route, to the heartbeats topic that the sink does not read.
+    assert cfg["transforms"] == "route,heartbeat,heartbeattable"
+    assert cfg["transforms.heartbeattable.regex"] == rf"\Q{contract.topic_prefix}.fbi_heartbeat\E"
+    assert cfg["transforms.heartbeattable.replacement"] == f"{contract.topic_prefix}.heartbeats"
+
+
+def test_heartbeat_table_may_not_share_a_contract_table_name(source_record, contract):
+    clash = f"other.{contract.tables[0].table_name.upper()}"
+    rec = SourceRecord(**{**source_record.__dict__, "labels": {"heartbeat_table": clash}})
+    with pytest.raises(ValueError, match="same name as a contract table"):
+        build_connector_config(rec, contract, settings())
+
+
+def test_connector_config_without_heartbeat_table_is_unchanged(source_record, contract):
+    cfg = build_connector_config(source_record, contract, settings())
+    assert cfg["transforms"] == "route,heartbeat"
+    assert "heartbeat.action.query" not in cfg
+
+
 def test_connector_config_requires_connection_details(contract):
     with pytest.raises(ValueError, match="db_host"):
         build_connector_config(SourceRecord("s1", "t1", secret_ref="env:X"), contract, settings())

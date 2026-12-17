@@ -153,9 +153,24 @@ def build_connector_config(source: SourceRecord, contract: Contract, settings: C
     }
     if source.labels.get("heartbeat_table"):
         heartbeat_table = _identifier(source.labels["heartbeat_table"], "heartbeat_table")
+        heartbeat_qualified = (heartbeat_table if "." in heartbeat_table else f"{schema}.{heartbeat_table}").lower()
         config["heartbeat.action.query"] = (
-            f"INSERT INTO {heartbeat_table} (id, ts) VALUES (1, NOW()) ON CONFLICT (id) DO UPDATE SET ts = EXCLUDED.ts"
+            f"INSERT INTO {heartbeat_qualified} (id, ts) VALUES (1, NOW())"
+            " ON CONFLICT (id) DO UPDATE SET ts = EXCLUDED.ts"
         )
+        # The action query only moves the slot if Debezium captures the write. So the table has to be
+        # in the publication and in table.include.list too. Otherwise filtered mode tries to remove it
+        # from the publication, which fails unless fbi_cdc owns the publication.
+        # Its events go to the heartbeats topic, which the sink does not read.
+        heartbeat_name = heartbeat_qualified.rsplit(".", 1)[1]
+        if heartbeat_name in {t.table_name for t in contract.tables}:
+            raise ValueError(f"heartbeat_table {heartbeat_table!r} has the same name as a contract table")
+        config["table.include.list"] += f",{heartbeat_qualified}"
+        config["column.include.list"] += "," + f"{heartbeat_qualified}.id".replace(".", r"\.")
+        config["transforms"] += ",heartbeattable"
+        config["transforms.heartbeattable.type"] = "org.apache.kafka.connect.transforms.RegexRouter"
+        config["transforms.heartbeattable.regex"] = rf"\Q{contract.topic_prefix}.{heartbeat_name}\E"
+        config["transforms.heartbeattable.replacement"] = f"{contract.topic_prefix}.heartbeats"
     if source.labels.get("signal_table"):
         config["signal.enabled.channels"] = "source,kafka"
         config["signal.data.collection"] = _identifier(source.labels["signal_table"], "signal_table")
