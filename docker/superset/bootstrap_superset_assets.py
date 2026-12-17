@@ -22,6 +22,10 @@ from pathlib import Path
 from asset_specs import (
     DELINQUENCY_COLUMNS,
     DELINQUENCY_METRICS,
+    PIPELINE_DEAD_LETTERED_COLUMNS,
+    PIPELINE_FRESHNESS_COLUMNS,
+    PIPELINE_OWNERSHIP_COLUMNS,
+    PIPELINE_ROWS_APPLIED_COLUMNS,
     PORTFOLIO_COLUMNS,
     REPAYMENT_COLUMNS,
     adhoc_metric,
@@ -80,6 +84,35 @@ def ensure_database(sqlalchemy_uri: str) -> Database:
     else:
         database.sqlalchemy_uri = sqlalchemy_uri
         database.expose_in_sqllab = True
+
+    db.session.commit()
+    return database
+
+
+def ensure_monitor_database(sqlalchemy_uri: str) -> Database:
+    database = (
+        db.session.query(Database)
+        .filter_by(database_name="Pipeline Health Warehouse")
+        .one_or_none()
+    )
+    if database is None:
+        database = Database(
+            database_name="Pipeline Health Warehouse",
+            sqlalchemy_uri=sqlalchemy_uri,
+            expose_in_sqllab=False,
+            allow_run_async=False,
+            allow_ctas=False,
+            allow_cvas=False,
+            allow_dml=False,
+        )
+        db.session.add(database)
+    else:
+        database.sqlalchemy_uri = sqlalchemy_uri
+        database.expose_in_sqllab = False
+        database.allow_run_async = False
+        database.allow_ctas = False
+        database.allow_cvas = False
+        database.allow_dml = False
 
     db.session.commit()
     return database
@@ -187,6 +220,7 @@ def ensure_dashboard(
     owner,
     charts: list[Slice],
     row_specs: list[dict],
+    roles: list | None = None,
 ) -> Dashboard:
     meta = json.loads((DASHBOARD_DIR / meta_filename).read_text(encoding="utf-8"))
     dashboard = (
@@ -213,6 +247,8 @@ def ensure_dashboard(
     dashboard.published = True
     dashboard.position_json = build_layout(row_specs, chart_lookup)
     dashboard.slices = charts
+    if roles is not None:
+        dashboard.roles = list(roles)
     db.session.commit()
     return dashboard
 
@@ -775,6 +811,101 @@ def create_repayment_assets(owner, database: Database) -> None:
     print("[assets] Repayment Behavior dashboard created.")
 
 
+def create_pipeline_health_assets(owner, database: Database, admin_role) -> None:
+    freshness_ds = ensure_dataset(
+        database, "pipeline_health_table_freshness",
+        (DATASET_DIR / "pipeline_health_table_freshness.sql").read_text(encoding="utf-8"),
+        owner, "last_applied_at", PIPELINE_FRESHNESS_COLUMNS,
+    )
+    ownership_ds = ensure_dataset(
+        database, "pipeline_health_engine_ownership",
+        (DATASET_DIR / "pipeline_health_engine_ownership.sql").read_text(encoding="utf-8"),
+        owner, "updated_at", PIPELINE_OWNERSHIP_COLUMNS,
+    )
+    dlt_ds = ensure_dataset(
+        database, "pipeline_health_dead_lettered_hourly",
+        (DATASET_DIR / "pipeline_health_dead_lettered_hourly.sql").read_text(encoding="utf-8"),
+        owner, "hour_bucket", PIPELINE_DEAD_LETTERED_COLUMNS,
+    )
+    rows_ds = ensure_dataset(
+        database, "pipeline_health_rows_applied_minute",
+        (DATASET_DIR / "pipeline_health_rows_applied_minute.sql").read_text(encoding="utf-8"),
+        owner, "minute_bucket", PIPELINE_ROWS_APPLIED_COLUMNS,
+    )
+
+    charts = [
+        ensure_chart("Table Freshness", "table", freshness_ds, {
+            "query_mode": "raw",
+            "all_columns": [
+                "source_id",
+                "table_name",
+                "target",
+                "engine",
+                "rows_applied",
+                "last_applied_at",
+                "seconds_since_last_apply",
+            ],
+            "row_limit": 5000,
+            "table_timestamp_format": "%Y-%m-%d %H:%M:%S",
+        }, owner),
+        ensure_chart("Engine Ownership by Source & Table", "table", ownership_ds, {
+            "query_mode": "raw",
+            "all_columns": [
+                "source_id",
+                "table_name",
+                "engine",
+                "shadow_engine",
+                "cutover_state",
+                "updated_at",
+            ],
+            "row_limit": 5000,
+            "table_timestamp_format": "%Y-%m-%d %H:%M:%S",
+        }, owner),
+        ensure_chart("Dead-lettered Events per Hour", "line", dlt_ds, {
+            "granularity_sqla": "hour_bucket",
+            "time_grain_sqla": "PT1H",
+            "metrics": [
+                adhoc_metric("Dead-lettered Events", "SUM(events_dead_lettered)"),
+            ],
+            "row_limit": 5000,
+            "y_axis_format": ",d",
+            "x_axis_format": "%Y-%m-%d %H:%M",
+            "zoomable": False,
+            "show_brush": "no",
+            "bottom_margin": 60,
+        }, owner),
+        ensure_chart("Rows Applied per Minute", "line", rows_ds, {
+            "granularity_sqla": "minute_bucket",
+            "time_grain_sqla": "PT1M",
+            "metrics": [
+                adhoc_metric("Rows Applied", "SUM(rows_applied)"),
+            ],
+            "row_limit": 5000,
+            "y_axis_format": ",d",
+            "x_axis_format": "%Y-%m-%d %H:%M",
+            "zoomable": False,
+            "show_brush": "no",
+            "bottom_margin": 60,
+        }, owner),
+    ]
+
+    ensure_dashboard(
+        "pipeline_health_dashboard.json",
+        owner,
+        charts,
+        [
+            {"id": "ROW-PH-TABLES",
+             "charts": ["Table Freshness", "Engine Ownership by Source & Table"],
+             "default_width": 6, "default_height": 42},
+            {"id": "ROW-PH-AUDIT",
+             "charts": ["Dead-lettered Events per Hour", "Rows Applied per Minute"],
+             "default_width": 6, "default_height": 42},
+        ],
+        roles=[admin_role],
+    )
+    print("[assets] Pipeline Health dashboard created.")
+
+
 def main() -> None:
     with app.app_context():
         admin_user = security_manager.find_user(
@@ -783,9 +914,15 @@ def main() -> None:
         if admin_user is None:
             raise RuntimeError("Superset admin user not found. Run 'superset init' first.")
 
+        admin_role = security_manager.find_role("Admin")
+        if admin_role is None:
+            raise RuntimeError("Superset Admin role not found. Run 'superset init' first.")
+
         database = ensure_database(os.environ["SUPERSET_WAREHOUSE_URI"])
+        monitor_database = ensure_monitor_database(os.environ["SUPERSET_WAREHOUSE_MONITOR_URI"])
 
         create_delinquency_assets(admin_user, database)
+        create_pipeline_health_assets(admin_user, monitor_database, admin_role)
 
         if mart_exists(database, "mart_portfolio_health"):
             create_portfolio_assets(admin_user, database)
