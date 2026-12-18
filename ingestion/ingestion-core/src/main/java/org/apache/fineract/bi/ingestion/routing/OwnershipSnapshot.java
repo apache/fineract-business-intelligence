@@ -69,7 +69,7 @@ public final class OwnershipSnapshot {
         if (e == null) {
             return new Route(Route.Target.SKIP, 0, meta.tenantId(), meta.generation(), "not owned by KAFKA");
         }
-        if ("PAUSED".equals(e.state())) {
+        if ("PAUSED".equals(e.state()) && (ENGINE.equals(e.engine()) || ENGINE.equals(e.shadowEngine()))) {
             return new Route(Route.Target.HOLD, e.epoch(), meta.tenantId(), meta.generation(), "ownership paused");
         }
         if (ENGINE.equals(e.engine())) {
