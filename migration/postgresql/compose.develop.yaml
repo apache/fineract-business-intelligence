@@ -19,15 +19,21 @@
 # the release jar, to check the migration against future releases:
 #   docker compose -f compose.yaml -f compose.develop.yaml ...
 # The image starts Fineract itself (Jib: java -cp @/app/jib-classpath-file ...); its classpath begins with
-# /app/plugins/*, where the base file already mounts the MariaDB driver.
+# /app/plugins/*, where we mount the MariaDB driver.
 x-develop: &develop
   image: apache/fineract:${FINERACT_DEVELOP_TAG:-develop}
   command: ["-Duser.home=/tmp", "-Dfile.encoding=UTF-8", "-Duser.timezone=UTC", "-Djava.security.egd=file:/dev/./urandom"]
+  volumes: !override []
   healthcheck:
     disable: true
 
+x-develop-mariadb: &develop-mariadb
+  <<: *develop
+  volumes: !override
+    - ./downloads/mariadb-java-client-${MARIADB_DRIVER_VERSION}.jar:/app/plugins/mariadb-java-client.jar:ro
+
 services:
-  fineract-mariadb: *develop
-  fineract-mariadb-schema: *develop
+  fineract-mariadb: *develop-mariadb
+  fineract-mariadb-schema: *develop-mariadb
   fineract-postgres-schema: *develop
   fineract-postgres: *develop
