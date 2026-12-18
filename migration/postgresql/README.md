@@ -477,7 +477,7 @@ Set `SOURCE_ENGINE=mysql`. What differs from MariaDB:
 `mysql`, `localhost:3307`), PostgreSQL 18.3 (`localhost:5432`) and Fineract on each, from the official release jar
 (Fineract connects as `root` and with the `test` Spring profile, which the seeding needs: don't copy these
 settings). `compose.develop.yaml` runs every Fineract on the image of Fineract's develop branch instead
-(`COMPOSE_FILE=compose.yaml:compose.develop.yaml`). The values in `.env.example` match it. Without `psql` and
+(`COMPOSE_FILE=compose.yaml:compose.develop.yaml`, Docker Compose 2.24.4 or newer for `!override`). The values in `.env.example` match it. Without `psql` and
 `mariadb` installed, use the client commands from the images, as `.env.example` shows (add
 `--skip-ssl-verify-server-cert` to the MariaDB one for the test setup's self-signed certificate).
 
@@ -506,6 +506,22 @@ git clone --branch 1.16.1 --depth 1 https://github.com/apache/fineract.git && cd
 
 Then stop `fineract-mariadb` and follow steps 2 to 5. `scripts/traffic.sh` keeps Fineract on the source busy during a
 CDC sync (inserts, updates and deletes through the API).
+
+The [offline migration workflow](../../.github/workflows/migration.yml) runs on changes to this directory or
+the workflow itself. Each job starts a fresh Compose stack for 1.16.1 or develop, creates a client and a savings
+account through the API, checks a deposit, stops Fineract and clones the source into a second tenant with a
+different product name. It runs `scripts/copy_all_tenants.sh` and uploads the three reconciliation reports.
+The JDBC drivers are downloaded for the job only. CI caches the SeaTunnel and Fineract 1.16.1 archives and
+verifies their Apache signatures and SeaTunnel’s SHA-512 on every use.
+
+After the clean copy, `scripts/ci_negative.py` adds small test tables to the disposable default tenant on both
+servers. It checks a matching baseline, then changes one thing at a time on PostgreSQL. Reconciliation must
+flag both the decimal totals and the account balance when the seeded savings balance changes from 123.45 to
+123.46, then pass again after restoration. Other cases cover swapped foreign keys, a shifted date, SQL NULL
+changed to the text `NULL`, and an orphan. Swapping two memberships without changing either column sum must change only
+the whole-row checksum.
+Finally, a source row that violates a PostgreSQL-only foreign key must stop the copy before it empties the target.
+The negative snapshots stay under `out/negative/` and do not replace the clean reports.
 
 ## What has been tested
 

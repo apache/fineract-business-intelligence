@@ -1,0 +1,149 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Offline PostgreSQL migration
+
+on:
+  pull_request:
+    paths:
+      - migration/postgresql/**
+      - .github/workflows/migration.yml
+  push:
+    branches: [main]
+    paths:
+      - migration/postgresql/**
+      - .github/workflows/migration.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  migrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        fineract: ['1.16.1', develop]
+    defaults:
+      run:
+        working-directory: migration/postgresql
+        shell: bash
+    env:
+      RELEASE: ${{ matrix.fineract }}
+      MARIADB_JOBS: 'false'
+      SOURCE_CLIENT: docker exec -i -e MYSQL_PWD pgmig-mariadb mariadb --skip-ssl-verify-server-cert
+      TARGET_CLIENT: docker exec -i -e PGPASSWORD -e PGOPTIONS pgmig-postgres psql
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: migration/postgresql/downloads/apache-seatunnel-3.1.0-bin.tar.gz
+          key: seatunnel-3.1.0-${{ hashFiles('migration/postgresql/scripts/ci_install.sh') }}
+
+      - name: Cache Fineract release archive
+        if: matrix.fineract == '1.16.1'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: migration/postgresql/downloads/apache-fineract-bin-1.16.1.tar.gz
+          key: fineract-1.16.1-${{ hashFiles('migration/postgresql/scripts/ci_install.sh') }}
+
+      - name: Verify and install migration dependencies
+        run: bash scripts/ci_install.sh "$RELEASE"
+
+      - name: Start MariaDB, Fineract and PostgreSQL
+        run: |
+          umask 077
+          : > .env
+          while IFS= read -r line; do
+            if [[ "$line" == *_PASSWORD=* ]]; then
+              password=$(openssl rand -hex 16)
+              echo "::add-mask::$password"
+              line="${line%%=*}=$password"
+            fi
+            printf '%s\n' "$line" >> .env
+          done < .env.example
+          if [[ "$RELEASE" == develop ]]; then
+            export COMPOSE_FILE=compose.yaml:compose.develop.yaml
+            echo "COMPOSE_FILE=$COMPOSE_FILE" >> "$GITHUB_ENV"
+          fi
+          mkdir -p data
+          docker compose up -d --wait --wait-timeout 180 mariadb postgres
+          docker compose up -d fineract-mariadb
+
+      - name: Initialize PostgreSQL with the same Fineract release
+        timeout-minutes: 10
+        run: |
+          docker compose run --rm fineract-postgres-schema > "$RUNNER_TEMP/liquibase.log" 2>&1 || {
+            tail -n 100 "$RUNNER_TEMP/liquibase.log"
+            exit 1
+          }
+          scripts/save_report_sql.sh
+
+      - name: Seed savings through Fineract and prepare a second tenant
+        timeout-minutes: 10
+        run: |
+          python3 -I scripts/ci_seed.py
+          docker compose stop fineract-mariadb
+          bash scripts/ci_second_tenant.sh
+
+      - name: Copy and reconcile all tenants and the tenant store
+        timeout-minutes: 20
+        run: |
+          SEATUNNEL_JAVA_HOME="$JAVA_HOME_17_X64" scripts/copy_all_tenants.sh
+          for tenant in out out/fineract_second; do
+            test -s "$tenant/reconciliation.md"
+            awk -F '\t' 'NR > 1 && $3 == 123.45 { found = 1 } END { exit !found }' "$tenant/after/savings.tsv" ||
+              { echo "Missing seeded balance in $tenant/after/savings.tsv"; exit 1; }
+          done
+          test -s out/reconciliation-tenants.md
+
+      - name: Check negative reconciliation cases and source pre-flight
+        timeout-minutes: 10
+        run: SEATUNNEL_JAVA_HOME="$JAVA_HOME_17_X64" python3 -I scripts/ci_negative.py
+
+      - name: Upload reconciliation reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: reconciliation-${{ matrix.fineract }}
+          path: |
+            migration/postgresql/out/reconciliation.md
+            migration/postgresql/out/fineract_second/reconciliation.md
+            migration/postgresql/out/reconciliation-tenants.md
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Show service logs on failure
+        if: failure()
+        run: |
+          if [[ -f .env ]]; then
+            docker compose logs --no-color --tail=200
+          fi
+
+      - name: Remove migration containers
+        if: always()
+        run: |
+          if [[ -f .env ]]; then
+            docker compose down --volumes --remove-orphans
+          fi
