@@ -514,6 +514,15 @@ different product name. It runs `scripts/copy_all_tenants.sh` and uploads the th
 The JDBC drivers are downloaded for the job only. CI caches the SeaTunnel and Fineract 1.16.1 archives and
 verifies their Apache signatures and SeaTunnel’s SHA-512 on every use.
 
+After the clean copy, `scripts/ci_negative.py` adds small test tables to the disposable default tenant on both
+servers. It checks a matching baseline, then changes one thing at a time on PostgreSQL. Reconciliation must
+flag both the decimal totals and the account balance when the seeded savings balance changes from 123.45 to
+123.46, then pass again after restoration. Other cases cover swapped foreign keys, a shifted date, SQL NULL
+changed to the text `NULL`, and an orphan. Swapping two memberships without changing either column sum must change only
+the whole-row checksum.
+Finally, a source row that violates a PostgreSQL-only foreign key must stop the copy before it empties the target.
+The negative snapshots stay under `out/negative/` and do not replace the clean reports.
+
 ## What has been tested
 
 On the Docker Compose setup, with databases seeded by Fineract's integration tests (small: a few tens of MB, about

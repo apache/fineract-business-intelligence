@@ -118,6 +118,10 @@ jobs:
           done
           test -s out/reconciliation-tenants.md
 
+      - name: Check negative reconciliation cases and source pre-flight
+        timeout-minutes: 10
+        run: SEATUNNEL_JAVA_HOME="$JAVA_HOME_17_X64" python3 -I scripts/ci_negative.py
+
       - name: Upload reconciliation reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
