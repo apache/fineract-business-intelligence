@@ -692,10 +692,11 @@ Superset bootstrap (`docker/superset/bootstrap_superset_assets.py`) automaticall
 - **Admin-only visibility:** `DASHBOARD_RBAC` is enabled in `docker/superset/superset_config.py` and the dashboard is restricted to the Superset `Admin` role. Non-admin users (such as `Gamma` branch managers) cannot discover the dashboard in listings, open it by direct URL, or query its datasets and charts.
 - **Dedicated warehouse connection:** The dashboard's datasets use a dedicated **Pipeline Health Warehouse** connection (`WAREHOUSE_MONITOR_USER`, excluded from SQL Lab with `expose_in_sqllab=False`) that only has `EXECUTE` on four narrow `SECURITY DEFINER` reporting functions in `warehouse/schema/access_control.sql` (`meta.pipeline_table_freshness()`, `meta.pipeline_engine_ownership()`, `meta.pipeline_dead_lettered_hourly()`, `meta.pipeline_rows_applied_minute()`). Direct `SELECT` on `meta` tables/views remains blocked for both `WAREHOUSE_MONITOR_USER` and `WAREHOUSE_READER_USER`.
 - **Charts:**
-  1. **Table Freshness:** `source_id`, `table_name`, `target`, `engine`, `rows_applied`, `last_applied_at`, and `seconds_since_last_apply` from `meta.v_table_freshness` (keeping `target` visible and preserving `NULL` freshness values).
+  1. **Table Freshness:** `source_id`, `table_name`, `target`, `engine`, `rows_applied`, `last_applied_at`, and `seconds_since_last_apply` from `meta.ingestion_ownership` (`engine <> 'NONE'`) left-joined with `meta.v_table_freshness` (keeping `target` visible and preserving `NULL` freshness values).
   2. **Engine Ownership by Source & Table:** Narrow projection of `meta.ingestion_ownership` (`source_id`, `table_name`, `engine`, `shadow_engine`, `cutover_state`, `updated_at`).
-  3. **Dead-lettered Events per Hour:** `meta.ingestion_audit.minute_bucket` truncated to hourly buckets (`hour_bucket`) with `SUM(events_dead_lettered)`.
-  4. **Rows Applied per Minute:** `meta.ingestion_audit.minute_bucket` with `SUM(rows_applied)`.
+  3. **Dead-lettered Events per Hour:** `meta.ingestion_audit.minute_bucket` truncated to hourly buckets (`hour_bucket`) with `SUM(events_dead_lettered)` (**Kafka sink only**).
+  4. **Rows Applied per Minute:** `meta.ingestion_audit.minute_bucket` with `SUM(rows_applied)` (**Kafka sink only**).
+- **Kafka-only scope of audit charts:** Only the Kafka sink's `ProgressReporter` writes to `meta.ingestion_audit`; the Python extractor writes to `meta.ingestion_progress` and does not populate `meta.ingestion_audit`. In Python-only deployments, **Dead-lettered Events per Hour** and **Rows Applied per Minute** legitimately appear empty and do not by themselves indicate an ingestion failure. In mixed-engine deployments, these two charts reflect Kafka activity only and must not be interpreted as total ingestion activity across engines. Use **Table Freshness** and **Engine Ownership by Source & Table** to inspect Python-owned tables.
 
 **Running**
 

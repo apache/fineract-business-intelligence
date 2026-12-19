@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import sys
@@ -42,14 +43,28 @@ from asset_specs import (  # noqa: E402
 )
 
 
+def _ensure_chart_calls() -> dict[str, ast.Call]:
+    tree = ast.parse(BOOTSTRAP_SOURCE)
+    calls: dict[str, ast.Call] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "ensure_chart"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            calls[node.args[0].value] = node
+    return calls
+
+
 def _chart_block(chart_name: str) -> str:
-    pattern = re.compile(
-        r'ensure_chart\("' + re.escape(chart_name) + r'".*?\}, owner\)',
-        re.DOTALL,
-    )
-    match = pattern.search(BOOTSTRAP_SOURCE)
-    assert match is not None, f"chart {chart_name!r} not found in bootstrap_superset_assets.py"
-    return match.group(0)
+    calls = _ensure_chart_calls()
+    assert chart_name in calls, f"chart {chart_name!r} not found in bootstrap_superset_assets.py"
+    segment = ast.get_source_segment(BOOTSTRAP_SOURCE, calls[chart_name])
+    assert segment is not None
+    return segment
 
 
 def test_pipeline_health_dashboard_spec_exists_and_is_valid():
@@ -180,3 +195,102 @@ def test_pipeline_table_freshness_sql_drives_from_ingestion_ownership():
     assert "f.table_name = o.table_name" in fn_sql
     assert "WHERE o.engine <> 'NONE'" in fn_sql
     assert "COALESCE(f.engine, o.engine) AS engine" in fn_sql
+
+
+@pytest.mark.parametrize("chart_name", ["Dead-lettered Events per Hour", "Rows Applied per Minute"])
+def test_audit_charts_document_kafka_only_scope_in_description(chart_name: str):
+    call = _ensure_chart_calls()[chart_name]
+    desc_kw = next((kw for kw in call.keywords if kw.arg == "description"), None)
+    assert desc_kw is not None, f"{chart_name!r} must pass description= to ensure_chart()"
+
+    desc = ast.literal_eval(desc_kw.value)
+    assert "Kafka" in desc
+    assert "Python" in desc
+    assert "empty" in desc.lower()
+
+
+def test_ensure_chart_persists_description_on_create_and_update():
+    tree = ast.parse(BOOTSTRAP_SOURCE)
+    fn = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "ensure_chart"
+    )
+    fn_src = ast.get_source_segment(BOOTSTRAP_SOURCE, fn)
+    assert fn_src is not None
+    assert "description: str | None = None" in fn_src
+    assert "description=description" in fn_src
+    assert "chart.description = description" in fn_src
+
+
+def test_docs_explain_kafka_only_audit_charts():
+    docs = (REPO_ROOT / "docs" / "cdc-ingestion.md").read_text(encoding="utf-8")
+    assert "Kafka-only scope of audit charts" in docs
+    assert "meta.ingestion_audit" in docs
+    assert "Python-only deployments" in docs
+
+
+def _load_ensure_chart_with_fakes():
+    class FakeSlice:
+        def __init__(self, **kwargs) -> None:
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+    store: dict[str, FakeSlice] = {}
+
+    class FakeQuery:
+        def filter_by(self, **kwargs):
+            self._name = kwargs["slice_name"]
+            return self
+
+        def one_or_none(self):
+            return store.get(self._name)
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.commits = 0
+
+        def query(self, model):
+            assert model is FakeSlice
+            return FakeQuery()
+
+        def add(self, obj: FakeSlice) -> None:
+            store[obj.slice_name] = obj
+
+        def commit(self) -> None:
+            self.commits += 1
+
+    class FakeDb:
+        session = FakeSession()
+
+    class FakeDatasource:
+        id = 7
+
+    tree = ast.parse(BOOTSTRAP_SOURCE)
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "ensure_chart")
+    mod = ast.Module(body=[fn], type_ignores=[])
+    ns = {"db": FakeDb(), "Slice": FakeSlice, "SqlaTable": FakeDatasource, "json": json}
+    exec(compile(mod, str(SUPERSET_DIR / "bootstrap_superset_assets.py"), "exec"), ns)
+    return ns["ensure_chart"], store, FakeDatasource(), ns["db"].session
+
+
+def test_ensure_chart_behaviour_create_update_preserve_and_idempotency():
+    ensure_chart, store, ds, session = _load_ensure_chart_with_fakes()
+
+    # 1. Create a chart with a description
+    c1 = ensure_chart("Rows Applied per Minute", "line", ds, {"row_limit": 5000}, "admin", description="Kafka only")
+    assert len(store) == 1
+    assert c1.description == "Kafka only"
+    assert session.commits == 1
+
+    # 2. Repeated call with description=None preserves existing description without duplicates
+    c2 = ensure_chart("Rows Applied per Minute", "line", ds, {"row_limit": 5000}, "admin")
+    assert c2 is c1
+    assert len(store) == 1
+    assert c2.description == "Kafka only"
+
+    # 3. Updating with an explicit description overwrites description without duplicates
+    c3 = ensure_chart(
+        "Rows Applied per Minute", "line", ds, {"row_limit": 5000}, "admin", description="Updated Kafka description"
+    )
+    assert c3 is c1
+    assert len(store) == 1
+    assert c3.description == "Updated Kafka description"

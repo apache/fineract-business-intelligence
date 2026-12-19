@@ -185,6 +185,7 @@ def ensure_chart(
     datasource: SqlaTable,
     params: dict,
     owner,
+    description: str | None = None,
 ) -> Slice:
     full_params = {
         "datasource": f"{datasource.id}__table",
@@ -200,6 +201,7 @@ def ensure_chart(
             datasource_id=datasource.id,
             params=json.dumps(full_params),
             owners=[owner],
+            description=description,
             cache_timeout=None,
         )
         db.session.add(chart)
@@ -210,6 +212,8 @@ def ensure_chart(
         chart.params = json.dumps(full_params)
         chart.query_context = ""
         chart.owners = [owner]
+        if description is not None:
+            chart.description = description
 
     db.session.commit()
     return chart
@@ -861,32 +865,54 @@ def create_pipeline_health_assets(owner, database: Database, admin_role) -> None
             "row_limit": 5000,
             "table_timestamp_format": "%Y-%m-%d %H:%M:%S",
         }, owner),
-        ensure_chart("Dead-lettered Events per Hour", "line", dlt_ds, {
-            "granularity_sqla": "hour_bucket",
-            "time_grain_sqla": "PT1H",
-            "metrics": [
-                adhoc_metric("Dead-lettered Events", "SUM(events_dead_lettered)"),
-            ],
-            "row_limit": 5000,
-            "y_axis_format": ",d",
-            "x_axis_format": "%Y-%m-%d %H:%M",
-            "zoomable": False,
-            "show_brush": "no",
-            "bottom_margin": 60,
-        }, owner),
-        ensure_chart("Rows Applied per Minute", "line", rows_ds, {
-            "granularity_sqla": "minute_bucket",
-            "time_grain_sqla": "PT1M",
-            "metrics": [
-                adhoc_metric("Rows Applied", "SUM(rows_applied)"),
-            ],
-            "row_limit": 5000,
-            "y_axis_format": ",d",
-            "x_axis_format": "%Y-%m-%d %H:%M",
-            "zoomable": False,
-            "show_brush": "no",
-            "bottom_margin": 60,
-        }, owner),
+        ensure_chart(
+            "Dead-lettered Events per Hour",
+            "line",
+            dlt_ds,
+            {
+                "granularity_sqla": "hour_bucket",
+                "time_grain_sqla": "PT1H",
+                "metrics": [
+                    adhoc_metric("Dead-lettered Events", "SUM(events_dead_lettered)"),
+                ],
+                "row_limit": 5000,
+                "y_axis_format": ",d",
+                "x_axis_format": "%Y-%m-%d %H:%M",
+                "zoomable": False,
+                "show_brush": "no",
+                "bottom_margin": 60,
+            },
+            owner,
+            description=(
+                "Shows dead-lettered events per hour reported by the Kafka sink (ProgressReporter). "
+                "Python extractor activity is not included in meta.ingestion_audit, so an empty chart "
+                "is expected in Python-only deployments."
+            ),
+        ),
+        ensure_chart(
+            "Rows Applied per Minute",
+            "line",
+            rows_ds,
+            {
+                "granularity_sqla": "minute_bucket",
+                "time_grain_sqla": "PT1M",
+                "metrics": [
+                    adhoc_metric("Rows Applied", "SUM(rows_applied)"),
+                ],
+                "row_limit": 5000,
+                "y_axis_format": ",d",
+                "x_axis_format": "%Y-%m-%d %H:%M",
+                "zoomable": False,
+                "show_brush": "no",
+                "bottom_margin": 60,
+            },
+            owner,
+            description=(
+                "Shows rows applied per minute reported by the Kafka sink (ProgressReporter). "
+                "Python extractor activity is not included in meta.ingestion_audit, so an empty chart "
+                "is expected in Python-only deployments."
+            ),
+        ),
     ]
 
     ensure_dashboard(
