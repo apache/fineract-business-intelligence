@@ -160,3 +160,23 @@ def test_pipeline_health_layout_includes_all_four_charts():
 
     for idx in range(1, 5):
         assert f"CHART-explore-{idx}" in position
+
+
+def test_pipeline_table_freshness_sql_drives_from_ingestion_ownership():
+    access_control_sql = (REPO_ROOT / "warehouse" / "schema" / "access_control.sql").read_text(encoding="utf-8")
+    match = re.search(
+        r"CREATE OR REPLACE FUNCTION meta\.pipeline_table_freshness\(\).*?\$\$;",
+        access_control_sql,
+        re.DOTALL,
+    )
+    assert match is not None
+    fn_sql = match.group(0)
+
+    assert "SECURITY DEFINER" in fn_sql
+    assert "SET search_path = meta, pg_temp" in fn_sql
+    assert "FROM meta.ingestion_ownership AS o" in fn_sql
+    assert "LEFT JOIN meta.v_table_freshness AS f" in fn_sql
+    assert "f.source_id = o.source_id" in fn_sql
+    assert "f.table_name = o.table_name" in fn_sql
+    assert "WHERE o.engine <> 'NONE'" in fn_sql
+    assert "COALESCE(f.engine, o.engine) AS engine" in fn_sql

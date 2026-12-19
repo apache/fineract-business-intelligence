@@ -95,15 +95,19 @@ SECURITY DEFINER
 SET search_path = meta, pg_temp
 AS $$
     SELECT
-        f.source_id,
-        f.table_name,
+        o.source_id,
+        o.table_name,
         f.target,
-        f.engine,
+        COALESCE(f.engine, o.engine) AS engine,
         f.rows_applied,
         f.last_source_ts,
         f.last_applied_at,
         f.seconds_since_last_apply
-    FROM meta.v_table_freshness f
+    FROM meta.ingestion_ownership AS o
+    LEFT JOIN meta.v_table_freshness AS f
+        ON f.source_id = o.source_id
+       AND f.table_name = o.table_name
+    WHERE o.engine <> 'NONE'
 $$;
 
 CREATE OR REPLACE FUNCTION meta.pipeline_engine_ownership()
