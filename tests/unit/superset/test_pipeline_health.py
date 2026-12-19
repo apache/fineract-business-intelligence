@@ -134,6 +134,8 @@ def test_dead_lettered_chart_uses_hourly_grain_and_sum():
     assert '"line"' in block
     assert '"hour_bucket"' in block
     assert '"PT1H"' in block
+    assert '"time_range": "Last week"' in block
+    assert '"row_limit": 5000' in block
     assert "SUM(events_dead_lettered)" in block
 
 
@@ -143,6 +145,8 @@ def test_rows_applied_chart_uses_minute_grain_and_sum():
     assert '"line"' in block
     assert '"minute_bucket"' in block
     assert '"PT1M"' in block
+    assert '"time_range": "Last day"' in block
+    assert '"row_limit": 5000' in block
     assert "SUM(rows_applied)" in block
 
 
@@ -226,6 +230,8 @@ def test_docs_explain_kafka_only_audit_charts():
     assert "Kafka-only scope of audit charts" in docs
     assert "meta.ingestion_audit" in docs
     assert "Python-only deployments" in docs
+    assert "Last week" in docs
+    assert "Last day" in docs
 
 
 def _load_ensure_chart_with_fakes():

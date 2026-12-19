@@ -872,6 +872,7 @@ def create_pipeline_health_assets(owner, database: Database, admin_role) -> None
             {
                 "granularity_sqla": "hour_bucket",
                 "time_grain_sqla": "PT1H",
+                "time_range": "Last week",
                 "metrics": [
                     adhoc_metric("Dead-lettered Events", "SUM(events_dead_lettered)"),
                 ],
@@ -896,6 +897,7 @@ def create_pipeline_health_assets(owner, database: Database, admin_role) -> None
             {
                 "granularity_sqla": "minute_bucket",
                 "time_grain_sqla": "PT1M",
+                "time_range": "Last day",
                 "metrics": [
                     adhoc_metric("Rows Applied", "SUM(rows_applied)"),
                 ],

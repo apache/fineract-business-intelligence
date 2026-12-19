@@ -694,8 +694,8 @@ Superset bootstrap (`docker/superset/bootstrap_superset_assets.py`) automaticall
 - **Charts:**
   1. **Table Freshness:** `source_id`, `table_name`, `target`, `engine`, `rows_applied`, `last_applied_at`, and `seconds_since_last_apply` from `meta.ingestion_ownership` (`engine <> 'NONE'`) left-joined with `meta.v_table_freshness` (keeping `target` visible and preserving `NULL` freshness values).
   2. **Engine Ownership by Source & Table:** Narrow projection of `meta.ingestion_ownership` (`source_id`, `table_name`, `engine`, `shadow_engine`, `cutover_state`, `updated_at`).
-  3. **Dead-lettered Events per Hour:** `meta.ingestion_audit.minute_bucket` truncated to hourly buckets (`hour_bucket`) with `SUM(events_dead_lettered)` (**Kafka sink only**).
-  4. **Rows Applied per Minute:** `meta.ingestion_audit.minute_bucket` with `SUM(rows_applied)` (**Kafka sink only**).
+  3. **Dead-lettered Events per Hour:** `meta.ingestion_audit.minute_bucket` truncated to hourly buckets (`hour_bucket`) with `SUM(events_dead_lettered)` and default window `Last week` (~168 hourly buckets) (**Kafka sink only**).
+  4. **Rows Applied per Minute:** `meta.ingestion_audit.minute_bucket` with `SUM(rows_applied)` and default window `Last day` (~1,440 minute buckets, staying within the 5,000-row chart limit even with 7-day audit retention) (**Kafka sink only**).
 - **Kafka-only scope of audit charts:** Only the Kafka sink's `ProgressReporter` writes to `meta.ingestion_audit`; the Python extractor writes to `meta.ingestion_progress` and does not populate `meta.ingestion_audit`. In Python-only deployments, **Dead-lettered Events per Hour** and **Rows Applied per Minute** legitimately appear empty and do not by themselves indicate an ingestion failure. In mixed-engine deployments, these two charts reflect Kafka activity only and must not be interpreted as total ingestion activity across engines. Use **Table Freshness** and **Engine Ownership by Source & Table** to inspect Python-owned tables.
 
 **Running**
