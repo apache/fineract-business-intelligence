@@ -116,7 +116,11 @@ def test_table_freshness_chart_keeps_target_and_freshness_columns():
     assert '"source_id"' in block
     assert '"table_name"' in block
     assert '"target"' in block
+    assert '"last_source_ts"' in block
+    assert '"last_applied_at"' in block
     assert '"seconds_since_last_apply"' in block
+    assert '"order_by_cols"' in block
+    assert 'json.dumps(["seconds_since_last_apply", False])' in block
 
 
 def test_engine_ownership_chart_shows_source_table_and_engine():
@@ -232,6 +236,9 @@ def test_docs_explain_kafka_only_audit_charts():
     assert "Python-only deployments" in docs
     assert "Last week" in docs
     assert "Last day" in docs
+    assert "last_source_ts" in docs
+    assert "seconds_since_last_apply" in docs
+    assert "NULLS FIRST" in docs
 
 
 def _load_ensure_chart_with_fakes():

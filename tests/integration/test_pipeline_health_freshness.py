@@ -55,7 +55,6 @@ def isolated_sources():
 
     def _create(engine_by_table: dict[str, str]) -> str:
         sid = f"test-ph-{uuid.uuid4().hex[:10]}"
-        created.append(sid)
         cur = admin.cursor()
         try:
             cur.execute(
@@ -73,6 +72,7 @@ def isolated_sources():
         except BaseException:
             admin.rollback()
             raise
+        created.append(sid)
         return sid
 
     try:
@@ -255,3 +255,48 @@ def test_monitor_role_executes_freshness_function_without_direct_table_select(is
         assert sqlstate(exc_view.value) == "42501"
     finally:
         monitor.close()
+
+
+def test_freshness_descending_sort_orders_null_first_and_stalest_before_limit(isolated_sources):
+    admin, create_source = isolated_sources
+    assert not admin.autocommit
+    sid = create_source({
+        "m_loan": "PYTHON",
+        "m_client": "PYTHON",
+        "m_office": "PYTHON",
+    })
+    now = datetime.now(UTC)
+    stale_source_ts = now - timedelta(seconds=1200)
+    stale_applied_at = now - timedelta(seconds=1000)
+    fresh_source_ts = now - timedelta(seconds=20)
+    fresh_applied_at = now - timedelta(seconds=10)
+
+    cur = admin.cursor()
+    try:
+        # m_loan: stale (1000s ago), m_client: fresh (10s ago), m_office: NULL progress
+        cur.execute(
+            "INSERT INTO meta.ingestion_progress "
+            "(source_id, table_name, target, writer_id, engine, rows_applied, last_source_ts, last_applied_at) "
+            "VALUES "
+            "(%s, 'm_loan', 'prod', 'w-1', 'PYTHON', 10, %s, %s), "
+            "(%s, 'm_client', 'prod', 'w-1', 'PYTHON', 20, %s, %s)",
+            (
+                sid, stale_source_ts, stale_applied_at,
+                sid, fresh_source_ts, fresh_applied_at,
+            ),
+        )
+
+        cur.execute(
+            "SELECT table_name, last_source_ts, seconds_since_last_apply "
+            "FROM meta.pipeline_table_freshness() "
+            "WHERE source_id = %s "
+            "ORDER BY seconds_since_last_apply DESC "
+            "LIMIT 2",
+            (sid,),
+        )
+        rows = cur.fetchall()
+        assert len(rows) == 2
+        assert rows[0][0] == "m_office" and rows[0][1] is None and rows[0][2] is None
+        assert rows[1][0] == "m_loan" and rows[1][1] == stale_source_ts and rows[1][2] >= 1000
+    finally:
+        admin.rollback()
