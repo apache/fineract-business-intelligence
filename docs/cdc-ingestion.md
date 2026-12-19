@@ -207,6 +207,55 @@ Copy `.env.example` to `.env`. Besides the database passwords it now needs `AIRF
 
 **Upgrading an existing environment.** Role creation runs only when the warehouse volume is first created. On an existing warehouse, as the admin role: re-apply `warehouse/schema/platform.sql`, create the engine role with the grants in `docker/postgres-warehouse/initdb/002_create_warehouse_roles.sh`, run `GRANT fbi_control_plane TO analytics_loader`, and run `UPDATE meta.source_registry SET secret_ref = 'env:FBI_SRC_DEMO_PASSWORD' WHERE secret_ref = 'env:FINERACT_CDC_PASSWORD'` (and rename the variable wherever you set it). Then recreate `connect` and `sink` and run one `dbt build --full-refresh` (the client hash key and the mart cursors are new). `SELECT meta.scrub_pii()` (admin only) clears date-of-birth values loaded before PII exclusion was switched on.
 
+**Upgrading for the Pipeline Health dashboard.** `compose.yaml` requires `WAREHOUSE_MONITOR_PASSWORD` for both `warehouse` and `superset` (`WAREHOUSE_MONITOR_USER` defaults to `analytics_monitor`, and `SUPERSET_WAREHOUSE_MONITOR_URI` is derived automatically from `WAREHOUSE_MONITOR_USER`, `WAREHOUSE_MONITOR_PASSWORD`, and `WAREHOUSE_DB_NAME`). Because init scripts do not re-run on an existing warehouse volume, substitute your values for `WAREHOUSE_ADMIN_USER` (default `analytics_admin`), `WAREHOUSE_DB_NAME` (default `analytics`), and `WAREHOUSE_MONITOR_USER` (default `analytics_monitor`) if customized:
+
+1. Generate a hex password (avoids SQL quotes and URI-reserved characters) and add it to `.env`:
+   ```powershell
+   python -c "import secrets; print(secrets.token_hex(24))"
+   ```
+   Add `WAREHOUSE_MONITOR_PASSWORD=<generated value>` (and optionally `WAREHOUSE_MONITOR_USER=analytics_monitor`) to `.env`. If you use a custom password containing URI-reserved characters (`@`, `:`, `/`, `?`, `#`, `%`), set an explicit URL-encoded `SUPERSET_WAREHOUSE_MONITOR_URI` in `.env` as well.
+2. Start (or recreate) `warehouse` so the new environment variables are loaded whether the container was running or stopped, and wait until PostgreSQL is healthy and accepting connections (existing volumes and data are preserved):
+   ```powershell
+   docker compose up -d --wait warehouse
+   docker compose exec warehouse sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+   ```
+   Proceed only after `pg_isready` reports `accepting connections`.
+3. Re-apply `warehouse/schema/access_control.sql` as the warehouse admin (idempotent; safe to run before the monitor role exists, creates the four `meta.pipeline_*()` functions, and revokes `PUBLIC` execution):
+   ```powershell
+   docker compose exec -T warehouse sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /warehouse-schema/access_control.sql'
+   ```
+4. Create or update the monitor role and apply only its least-privilege grants from `docker/postgres-warehouse/initdb/002_create_warehouse_roles.sh`. This uses `psql`'s `\getenv` (PostgreSQL 15+) so credentials are read from the container environment rather than passed as command-line arguments, and avoids re-running the full init script (which also resets existing `loader`, `engine`, and `reader` roles):
+   ```powershell
+   @'
+   \getenv monitor_user WAREHOUSE_MONITOR_USER
+   \getenv monitor_password WAREHOUSE_MONITOR_PASSWORD
+   \getenv db_name POSTGRES_DB
+   SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'monitor_user', :'monitor_password')
+   WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'monitor_user') \gexec
+   SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L', :'monitor_user', :'monitor_password') \gexec
+   SELECT format('GRANT CONNECT ON DATABASE %I TO %I', :'db_name', :'monitor_user') \gexec
+   SELECT format('GRANT USAGE ON SCHEMA meta TO %I', :'monitor_user') \gexec
+   SELECT format('REVOKE ALL ON ALL TABLES IN SCHEMA meta FROM %I', :'monitor_user') \gexec
+   SELECT format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA meta FROM %I', :'monitor_user') \gexec
+   SELECT format(
+       'GRANT EXECUTE ON FUNCTION '
+       'meta.pipeline_table_freshness(), '
+       'meta.pipeline_engine_ownership(), '
+       'meta.pipeline_dead_lettered_hourly(), '
+       'meta.pipeline_rows_applied_minute() TO %I',
+       :'monitor_user'
+   ) \gexec
+   SELECT format('REVOKE ALL ON SCHEMA raw, raw_shadow, raw_views, staging, intermediate, analytics FROM %I', :'monitor_user') \gexec
+   '@ | docker compose exec -T warehouse sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+   ```
+   Repeating steps 3 and 4 with the same `.env` values is safe; changing `WAREHOUSE_MONITOR_PASSWORD` intentionally updates the role password, so always complete step 5 afterward to keep PostgreSQL and Superset synchronized.
+5. Recreate `superset` and wait for its healthcheck so it picks up `SUPERSET_WAREHOUSE_MONITOR_URI`, then refresh Superset assets if Superset was already initialized:
+   ```powershell
+   docker compose up -d --wait superset
+   docker compose exec superset bash /workspace/docker/superset/refresh_superset_assets.sh
+   ```
+6. Verify that `WAREHOUSE_MONITOR_USER` can execute all four `meta.pipeline_*()` functions, receives `permission denied` on direct `SELECT` against `meta` and `analytics` objects, and that a Superset admin can open `/superset/dashboard/pipeline-health-dashboard/`.
+
 **Add the CDC stack**
 
 ```powershell
