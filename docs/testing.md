@@ -141,6 +141,18 @@ pytest tests/integration -v
 - `admin` queries return rows across all offices.
 - No user can bypass the `meta.user_office_mapping` lookup.
 
+`tests/integration/test_delinquency_latest_snapshot.py` verifies that the latest
+Delinquency dataset selects the newest date for each source even when PAR is zero.
+It covers a transition from positive to zero PAR, an always-zero source, sources
+with different latest dates, retained history and the empty-username guard. The
+tests reuse the reader connection and seeded `admin` identity above, and execute
+the dataset SQL against connection-local temporary rows that are rolled back.
+They do not modify existing mart data. To run only these regressions:
+
+```bash
+pytest tests/integration/test_delinquency_latest_snapshot.py -v
+```
+
 ---
 
 ## 5. Code Quality — Linters

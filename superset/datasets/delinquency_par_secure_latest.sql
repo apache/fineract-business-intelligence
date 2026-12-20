@@ -17,15 +17,9 @@
 select *
 from analytics.mart_delinquency_par m
 where (m.source_id, m.snapshot_date) in (
-    select
-        d.source_id,
-        coalesce(max(d.snapshot_date) filter (where d.has_par), max(d.snapshot_date))
-    from (
-        select source_id, snapshot_date, sum(par_30_amount) > 0 as has_par
-        from analytics.mart_delinquency_par
-        group by source_id, snapshot_date
-    ) d
-    group by d.source_id
+    select source_id, max(snapshot_date)
+    from analytics.mart_delinquency_par
+    group by source_id
 )
 and (
     '{{ username }}' != ''
