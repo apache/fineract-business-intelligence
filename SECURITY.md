@@ -608,6 +608,7 @@ Per-file Apache header enforcement across source files using a custom script.
 | `WAREHOUSE_ADMIN_PASSWORD` | `.env` / CI `.env.example` | Public placeholder | Rotate; restrict to DDL operations only |
 | `WAREHOUSE_LOADER_PASSWORD` | `.env` / CI `.env.example` | Public placeholder | Rotate |
 | `WAREHOUSE_READER_PASSWORD` | `.env` / CI `.env.example` | Public placeholder | Rotate; `SELECT`-only grants enforced |
+| `WAREHOUSE_MONITOR_PASSWORD` | `.env` / CI `.env.example` | Public placeholder | Rotate; `EXECUTE`-only grants on `meta.pipeline_*()` functions enforced; update the PostgreSQL monitoring role password, recreate `superset`, and refresh assets after rotation |
 | `SUPERSET_SECRET_KEY` | `.env` / CI `.env.example` | Public placeholder | **Must** be a random 32-byte hex value |
 | `SUPERSET_ADMIN_PASSWORD` | `.env` / CI `.env.example` | Public placeholder | Rotate; enforce strong password policy |
 | `PGPASSWORD` (CI fineract-db) | `ci.yml` plain text | `skdcnwauicn2ucnaecasdsajdnizucawencascdca` | Not applicable — CI-only, ephemeral container, no real data |
