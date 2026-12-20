@@ -146,20 +146,23 @@ def test_engine_ownership_chart_shows_source_table_and_engine():
 
 
 def test_dead_lettered_chart_uses_hourly_grain_and_sum():
-    block = _chart_block("Dead-lettered Events per Hour")
+    call = _ensure_chart_calls()["Dead-lettered Events per Hour"]
+    assert ast.literal_eval(call.args[1]) == "bar"
 
-    assert '"line"' in block
+    block = _chart_block("Dead-lettered Events per Hour")
     assert '"hour_bucket"' in block
     assert '"PT1H"' in block
     assert '"time_range": "168 hours ago : now"' in block
     assert '"row_limit": 5000' in block
+    assert '"show_brush": False' in block
     assert "SUM(events_dead_lettered)" in block
 
 
 def test_rows_applied_chart_uses_minute_grain_and_sum():
-    block = _chart_block("Rows Applied per Minute")
+    call = _ensure_chart_calls()["Rows Applied per Minute"]
+    assert ast.literal_eval(call.args[1]) == "line"
 
-    assert '"line"' in block
+    block = _chart_block("Rows Applied per Minute")
     assert '"minute_bucket"' in block
     assert '"PT1M"' in block
     assert '"time_range": "24 hours ago : now"' in block
@@ -302,21 +305,30 @@ def test_ensure_chart_behaviour_create_update_preserve_and_idempotency():
     ensure_chart, store, ds, session = _load_ensure_chart_with_fakes()
 
     # 1. Create a chart with a description
-    c1 = ensure_chart("Rows Applied per Minute", "line", ds, {"row_limit": 5000}, "admin", description="Kafka only")
+    c1 = ensure_chart(
+        "Dead-lettered Events per Hour", "line", ds, {"row_limit": 5000}, "admin", description="Kafka only"
+    )
     assert len(store) == 1
     assert c1.description == "Kafka only"
     assert session.commits == 1
 
     # 2. Repeated call with description=None preserves existing description without duplicates
-    c2 = ensure_chart("Rows Applied per Minute", "line", ds, {"row_limit": 5000}, "admin")
+    c2 = ensure_chart("Dead-lettered Events per Hour", "line", ds, {"row_limit": 5000}, "admin")
     assert c2 is c1
     assert len(store) == 1
     assert c2.description == "Kafka only"
 
-    # 3. Updating with an explicit description overwrites description without duplicates
+    # 3. Updating with an explicit description and viz_type updates both without duplicates
     c3 = ensure_chart(
-        "Rows Applied per Minute", "line", ds, {"row_limit": 5000}, "admin", description="Updated Kafka description"
+        "Dead-lettered Events per Hour",
+        "bar",
+        ds,
+        {"row_limit": 5000},
+        "admin",
+        description="Updated Kafka description",
     )
     assert c3 is c1
     assert len(store) == 1
+    assert c3.viz_type == "bar"
+    assert json.loads(c3.params)["viz_type"] == "bar"
     assert c3.description == "Updated Kafka description"

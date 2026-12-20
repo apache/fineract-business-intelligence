@@ -880,7 +880,7 @@ def create_pipeline_health_assets(owner, database: Database, admin_role) -> None
         }, owner),
         ensure_chart(
             "Dead-lettered Events per Hour",
-            "line",
+            "bar",
             dlt_ds,
             {
                 "granularity_sqla": "hour_bucket",
@@ -892,8 +892,7 @@ def create_pipeline_health_assets(owner, database: Database, admin_role) -> None
                 "row_limit": 5000,
                 "y_axis_format": ",d",
                 "x_axis_format": "%Y-%m-%d %H:%M",
-                "zoomable": False,
-                "show_brush": "no",
+                "show_brush": False,
                 "bottom_margin": 60,
             },
             owner,
