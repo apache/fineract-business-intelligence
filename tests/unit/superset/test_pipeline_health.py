@@ -110,15 +110,28 @@ def test_pipeline_health_column_specs_are_complete_and_unique(columns: list[dict
 
 
 def test_table_freshness_chart_keeps_target_and_freshness_columns():
-    block = _chart_block("Table Freshness")
+    call = _ensure_chart_calls()["Table Freshness"]
+    params_dict = call.args[3]
+    assert isinstance(params_dict, ast.Dict)
+    params = {
+        ast.literal_eval(k): v
+        for k, v in zip(params_dict.keys, params_dict.values, strict=True)
+        if k is not None
+    }
+    assert ast.literal_eval(params["all_columns"]) == [
+        "source_id",
+        "table_name",
+        "target",
+        "engine",
+        "seconds_since_last_apply",
+        "rows_applied",
+        "last_source_ts",
+        "last_applied_at",
+    ]
+    assert ast.literal_eval(params["row_limit"]) == 5000
 
+    block = _chart_block("Table Freshness")
     assert '"table"' in block
-    assert '"source_id"' in block
-    assert '"table_name"' in block
-    assert '"target"' in block
-    assert '"last_source_ts"' in block
-    assert '"last_applied_at"' in block
-    assert '"seconds_since_last_apply"' in block
     assert '"order_by_cols"' in block
     assert 'json.dumps(["seconds_since_last_apply", False])' in block
 
