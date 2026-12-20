@@ -316,6 +316,8 @@ jobs:
           WAREHOUSE_ENGINE_PASSWORD: analytics_engine_dev_only
           WAREHOUSE_ADMIN_USER: analytics_admin
           WAREHOUSE_ADMIN_PASSWORD: analytics_admin_dev_only
+          WAREHOUSE_MONITOR_USER: analytics_monitor
+          WAREHOUSE_MONITOR_PASSWORD: analytics_monitor_dev_only
         run: pytest tests/integration -v
 
       - name: Smoke 01 - PAR hierarchy PAR 30 >= PAR 60 >= PAR 90 always
