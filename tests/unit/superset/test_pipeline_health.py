@@ -154,6 +154,7 @@ def test_dead_lettered_chart_uses_hourly_grain_and_sum():
     assert '"PT1H"' in block
     assert '"time_range": "168 hours ago : now"' in block
     assert '"row_limit": 5000' in block
+    assert '"y_axis_format": "SMART_NUMBER"' in block
     assert '"show_brush": False' in block
     assert "SUM(events_dead_lettered)" in block
 

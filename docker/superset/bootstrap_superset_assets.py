@@ -890,7 +890,7 @@ def create_pipeline_health_assets(owner, database: Database, admin_role) -> None
                     adhoc_metric("Dead-lettered Events", "SUM(events_dead_lettered)"),
                 ],
                 "row_limit": 5000,
-                "y_axis_format": ",d",
+                "y_axis_format": "SMART_NUMBER",
                 "x_axis_format": "%Y-%m-%d %H:%M",
                 "show_brush": False,
                 "bottom_margin": 60,
