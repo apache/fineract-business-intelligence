@@ -27,6 +27,8 @@ DATASET_DIR = Path(__file__).resolve().parent.parent.parent / "superset" / "data
 DATASET_FILES = [
     "delinquency_par_secure_all_dates.sql",
     "delinquency_par_secure_latest.sql",
+    "portfolio_borrowers_secure_all_dates.sql",
+    "portfolio_borrowers_secure_latest.sql",
     "portfolio_health_secure_all_dates.sql",
     "portfolio_health_secure_latest.sql",
     "repayment_behavior_secure_all_dates.sql",
@@ -147,6 +149,7 @@ def test_username_with_embedded_quote_does_not_break_out_of_the_predicate(conn, 
 OTHER_SOURCE = "it-other-bank"
 MART_FOR_DATASET = {
     "delinquency_par": ("analytics.mart_delinquency_par", "snapshot_date"),
+    "portfolio_borrowers": ("analytics.fact_loan_snapshot", "snapshot_date"),
     "portfolio_health": ("analytics.mart_portfolio_health", "snapshot_date"),
     "repayment_behavior": ("analytics.mart_repayment_behavior", "reporting_date"),
 }

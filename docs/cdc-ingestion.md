@@ -319,6 +319,19 @@ python -m extractor.cli reconcile
 
 Sources owned by Kafka show `skipped`; the Python engine only touches tables it owns (section 7).
 
+For missed inserts or updates, run an on-demand value comparison and repair:
+
+```sh
+python -m extractor.cli repair --source-id default --table m_loan_repayment_schedule
+```
+
+Repair compares a registered source with each Python-owned target and re-reads missing or mismatched rows by primary key.
+It applies those rows through the shared warehouse write path and preserves the extraction watermark. This works
+when the source modification timestamp is null or unchanged. Existing delete detection runs separately with
+`reconcile`. The comparison scans both sides before writing and follows the extractor's personal-data settings.
+Each table and target repairs up to `RECONCILE_REPAIR_LIMIT` keys per run (default 5000); a truncated run reports
+`partial` and can be run again to process the remaining rows.
+
 **Check what landed**
 
 ```powershell
@@ -393,6 +406,8 @@ python -m controlplane.cli --actor you register-source --source-id cdc-src-004 -
 This writes one registry row and 13 ownership rows ("KAFKA owns every table").
 
 `--secret-ref` must be an allowed reference, and it is bound to its own source, because a source's `secret_ref` is resolved on the workers and sent to the source's `db_host`. An `env:` reference must be exactly `env:FBI_SRC_<SOURCE_ID>_PASSWORD` (source id upper-cased, `-` written as `_` and `_` as `__`; `cdc-src-004` uses `FBI_SRC_CDC_SRC_004_PASSWORD`), and it must also match `FBI_SECRET_ENV_ALLOWLIST`. A `file:` reference must sit below `FBI_SECRET_DIR/<source_id>/`. A reference listed in `FBI_SHARED_SECRET_REFS` may be used by any source; the sample `.env` lists `env:FBI_SRC_DEMO_PASSWORD` so the demo databases can share one password, and production should leave it empty. Re-registering an existing source with a different host, port, database, user or secret needs `--allow-connection-change`; the onboarding DAG never changes an existing source and validates a new one before writing anything. Kafka Connect applies the same limits (`CONNECT_ENV_ALLOWLIST`, `CONNECT_FILE_ALLOWED_PATHS`). Source connections verify TLS by default; for the local demo database set `$env:FBI_DEFAULT_SSLMODE = "disable"` in the window where you run the control-plane commands.
+
+A source whose captured tables can sit quiet while other tables or databases on the same server are busy needs a heartbeat table. Without one, its replication slot never moves and keeps all of the server's WAL (657 MB in 30 minutes at 100 tps elsewhere in a test), until `max_slot_wal_keep_size` drops the slot. On the source, run `CREATE TABLE public.fbi_heartbeat (id int PRIMARY KEY, ts timestamptz)`, `GRANT SELECT, INSERT, UPDATE ON public.fbi_heartbeat TO fbi_cdc` and `ALTER PUBLICATION fbi_cdc ADD TABLE public.fbi_heartbeat`, then register the source with `--labels '{"heartbeat_table": "public.fbi_heartbeat"}'`. The connector then writes to the table on every heartbeat, captures it, and sends its events to `fineract.cdc.heartbeats`, which the sink does not read. The table must be in the publication; a heartbeat table may not share a name with a contract table.
 
 **Step 3. Create the connector.** Wait about 8 seconds first so the sink learns about the new source (it refreshes every 5 seconds); otherwise the first messages are dead-lettered as `UNKNOWN_SOURCE`.
 

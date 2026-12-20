@@ -28,6 +28,7 @@ if str(SUPERSET_DIR) not in sys.path:
 from asset_specs import (  # noqa: E402
     DELINQUENCY_COLUMNS,
     DELINQUENCY_METRICS,
+    PORTFOLIO_BORROWER_COLUMNS,
     PORTFOLIO_COLUMNS,
     REPAYMENT_COLUMNS,
     adhoc_metric,
@@ -75,6 +76,19 @@ def test_repayment_columns_have_no_duplicate_names():
     assert len(names) == len(set(names))
 
 
+def test_portfolio_borrower_columns_have_no_duplicate_names():
+    names = [col["name"] for col in PORTFOLIO_BORROWER_COLUMNS]
+
+    assert len(names) == len(set(names))
+
+
+def test_portfolio_borrower_columns_expose_client_hash_not_client_id():
+    names = [col["name"] for col in PORTFOLIO_BORROWER_COLUMNS]
+
+    assert "client_hash" in names
+    assert "client_id" not in names
+
+
 def test_repayment_columns_expose_client_hash_not_client_id():
     names = [col["name"] for col in REPAYMENT_COLUMNS]
 
@@ -96,7 +110,9 @@ def test_delinquency_metrics_guard_against_division_by_zero():
         assert "NULLIF" in metric["expression"]
 
 
-@pytest.mark.parametrize("columns", [DELINQUENCY_COLUMNS, PORTFOLIO_COLUMNS, REPAYMENT_COLUMNS])
+@pytest.mark.parametrize(
+    "columns", [DELINQUENCY_COLUMNS, PORTFOLIO_BORROWER_COLUMNS, PORTFOLIO_COLUMNS, REPAYMENT_COLUMNS]
+)
 def test_every_dataset_exposes_the_source_identity(columns):
     names = [col["name"] for col in columns]
     assert "source_id" in names and "tenant_id" in names

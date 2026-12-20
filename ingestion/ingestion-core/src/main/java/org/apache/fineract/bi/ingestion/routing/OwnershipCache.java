@@ -35,7 +35,7 @@ public final class OwnershipCache implements OwnershipView {
 
     private static final String OWNERSHIP_SQL =
             "SELECT source_id, table_name, engine, shadow_engine, cutover_state, epoch "
-                    + "FROM meta.ingestion_ownership WHERE engine = 'KAFKA' OR shadow_engine = 'KAFKA'";
+                    + "FROM meta.ingestion_ownership";
     private static final String SOURCES_SQL =
             "SELECT source_id, tenant_id, capture_generation FROM meta.source_registry";
 

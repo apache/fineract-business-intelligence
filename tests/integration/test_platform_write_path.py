@@ -20,15 +20,21 @@ import os
 import threading
 import time
 import uuid
+from dataclasses import replace
+from datetime import UTC, date, datetime
 
 import pg8000.dbapi
 import pytest
 
-from controlplane.db import PgConfig, connect
+from controlplane.contract import load_contract
+from controlplane.db import PgConfig, connect, quote_ident
 from controlplane.ownership import Action, CutoverState, Engine, TransitionError, TransitionRequest
 from controlplane.ownership_repo import OwnershipRepository
 from controlplane.reconcile import run_cutover_gate
 from controlplane.registry import SourceRecord, SourceRegistry
+from extractor.config import ExtractSettings, warehouse_config
+from extractor.extractor import Assignment, SourceExtractor
+from extractor.watermark_manager import WatermarkManager
 
 TABLE = "batch_job_instance"
 STAGE = "stage_raw_batch_job_instance"
@@ -402,3 +408,87 @@ def test_reregistered_source_never_reuses_a_connector_name(conn, admin, source):
     cur = conn.cursor()
     cur.execute("DELETE FROM meta.source_generation_floor WHERE source_id = %s", (source,))
     conn.commit()
+
+
+@pytest.mark.parametrize("target", ["prod", "shadow"])
+def test_python_repair_is_bounded_and_preserves_watermark_and_personal_data(conn, admin, source, target):
+    table = load_contract().table("m_client")
+    repo = OwnershipRepository(conn)
+    repo.ensure_rows(source, [table.table_name])
+    conn.commit()
+    owner = Engine.PYTHON if target == "prod" else Engine.KAFKA
+    repo.apply(source, [table.table_name], TransitionRequest(Action.ASSIGN, "it", "test", engine=owner))
+    if target == "shadow":
+        request = TransitionRequest(Action.START_SHADOW, "it", "test", engine=Engine.PYTHON)
+        repo.apply(source, [table.table_name], request)
+    assignment = Assignment(table, target, repo.get(source, table.table_name).epoch)
+    conn.commit()
+
+    config = warehouse_config()
+    extractor = SourceExtractor(
+        SourceRecord(source, f"tenant-{source}", compat_schema="pg_temp"),
+        config,
+        ExtractSettings(page_size=7, reconcile_bucket_size=10, reconcile_repair_limit=25, exclude_pii=True),
+    )
+    raw_table = f'{"raw" if target == "prod" else "raw_shadow"}.raw_m_client'
+    other_table = f'{"raw_shadow" if target == "prod" else "raw"}.raw_m_client'
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    birth_date = date(2000, 1, 1)
+    src = admin.cursor()
+    columns = ", ".join(f"{quote_ident(col.name)} {col.type}" for col in table.columns)
+    src.execute(f"CREATE TEMP TABLE m_client ({columns})")
+    src.execute(
+        "INSERT INTO pg_temp.m_client (id, status_enum, date_of_birth, last_modified_on_utc) "
+        "VALUES (-1, 100, %s, NULL), (0, 100, %s, %s), (1, 100, %s, %s), (50, 100, NULL, NULL)",
+        (birth_date, birth_date, timestamp, birth_date, timestamp),
+    )
+    admin.commit()
+    wh = connect(config)
+    marks = WatermarkManager(wh, source)
+    try:
+        initial = SourceExtractor(extractor.source, config, replace(extractor.settings, exclude_pii=False))
+        assert initial._process(admin, wh, marks, assignment, "backfill").rows_applied == 4
+        watermark = marks.get(table.table_name, target)
+        assert watermark is not None and watermark.cursor_value == timestamp
+        src.execute("UPDATE pg_temp.m_client SET status_enum = 200 WHERE id <= 0")
+        src.execute("UPDATE pg_temp.m_client SET date_of_birth = '2001-01-01'")
+        src.execute("DELETE FROM pg_temp.m_client WHERE id = 50")
+        src.execute(
+            "INSERT INTO pg_temp.m_client (id, status_enum, date_of_birth) "
+            "SELECT id, 300, '2001-01-01' FROM generate_series(2, 31) AS id"
+        )
+        admin.commit()
+
+        fenced = extractor._process(admin, wh, marks, replace(assignment, epoch=assignment.epoch - 1), "repair")
+        assert fenced.status == "fenced" and fenced.rows_applied == 0
+
+        first = extractor._process(admin, wh, marks, assignment, "repair")
+        assert (first.status, first.rows_read, first.rows_applied) == ("partial", 25, 25)
+        second = extractor._process(admin, wh, marks, assignment, "repair")
+        assert (second.status, second.rows_read, second.rows_applied) == ("ok", 7, 7)
+        third = extractor._process(admin, wh, marks, assignment, "repair")
+        assert (third.status, third.rows_read, third.rows_applied) == ("ok", 0, 0)
+
+        cursor = wh.cursor()
+        cursor.execute(
+            f"SELECT id, status_enum, date_of_birth, last_modified_on_utc, _is_deleted FROM {raw_table} "
+            "WHERE source_id = %s ORDER BY id",
+            (source,),
+        )
+        assert [tuple(row) for row in cursor.fetchall()] == [
+            (-1, 200, birth_date, None, False),
+            (0, 200, birth_date, timestamp, False),
+            (1, 100, birth_date, timestamp, False),
+            *((key, 300, None, None, False) for key in range(2, 32)),
+            (50, 100, None, None, False),
+        ]
+        cursor.execute(f"SELECT count(*) FROM {other_table} WHERE source_id = %s", (source,))
+        assert cursor.fetchone()[0] == 0
+        assert marks.get(table.table_name, target) == watermark
+    finally:
+        wh.close()
+        cursor = conn.cursor()
+        cursor.execute(f"DELETE FROM {raw_table} WHERE source_id = %s", (source,))
+        cursor.execute("DELETE FROM meta.ingestion_progress WHERE source_id = %s", (source,))
+        cursor.execute("DELETE FROM meta.extract_watermarks WHERE source_id = %s", (source,))
+        conn.commit()

@@ -26,6 +26,7 @@ from asset_specs import (
     PIPELINE_FRESHNESS_COLUMNS,
     PIPELINE_OWNERSHIP_COLUMNS,
     PIPELINE_ROWS_APPLIED_COLUMNS,
+    PORTFOLIO_BORROWER_COLUMNS,
     PORTFOLIO_COLUMNS,
     REPAYMENT_COLUMNS,
     adhoc_metric,
@@ -438,6 +439,16 @@ def create_portfolio_assets(owner, database: Database) -> None:
         (DATASET_DIR / "portfolio_health_secure_latest.sql").read_text(encoding="utf-8"),
         owner, "snapshot_date", PORTFOLIO_COLUMNS,
     )
+    borrower_all_ds = ensure_dataset(
+        database, "portfolio_borrowers_secure_all_dates",
+        (DATASET_DIR / "portfolio_borrowers_secure_all_dates.sql").read_text(encoding="utf-8"),
+        owner, "snapshot_date", PORTFOLIO_BORROWER_COLUMNS,
+    )
+    borrower_lat_ds = ensure_dataset(
+        database, "portfolio_borrowers_secure_latest",
+        (DATASET_DIR / "portfolio_borrowers_secure_latest.sql").read_text(encoding="utf-8"),
+        owner, "snapshot_date", PORTFOLIO_BORROWER_COLUMNS,
+    )
 
     npa_ratio_expr = "(SUM(npa_outstanding_amount)*100)/NULLIF(SUM(gross_loan_portfolio),0)"
 
@@ -454,9 +465,9 @@ def create_portfolio_assets(owner, database: Database) -> None:
             "number_format": ",d",
             "subheader": "Active loan accounts",
         }, owner),
-        ensure_chart("Active Borrowers", "big_number_total", lat_ds, {
-            "metric": adhoc_metric("Borrowers", "SUM(active_borrower_count)"),
-            "metrics": [adhoc_metric("Borrowers", "SUM(active_borrower_count)")],
+        ensure_chart("Active Borrowers", "big_number_total", borrower_lat_ds, {
+            "metric": adhoc_metric("Borrowers", "COUNT(DISTINCT client_hash)"),
+            "metrics": [adhoc_metric("Borrowers", "COUNT(DISTINCT client_hash)")],
             "number_format": ",d",
             "subheader": "Unique active borrowers",
         }, owner),
@@ -508,12 +519,12 @@ def create_portfolio_assets(owner, database: Database) -> None:
             "show_brush": "no",
             "bottom_margin": 60,
         }, owner),
-        ensure_chart("Active Borrowers & Loans Trend", "line", all_ds, {
+        ensure_chart("Active Borrowers & Loans Trend", "line", borrower_all_ds, {
             "granularity_sqla": "snapshot_date",
             "time_grain_sqla": "P1D",
             "metrics": [
-                adhoc_metric("Borrowers", "SUM(active_borrower_count)"),
-                adhoc_metric("Loans",     "SUM(active_loan_count)"),
+                adhoc_metric("Borrowers", "COUNT(DISTINCT client_hash)"),
+                adhoc_metric("Loans",     "COUNT(DISTINCT (source_id, tenant_id, loan_id))"),
             ],
             "row_limit": 5000,
             "y_axis_format": ",d",

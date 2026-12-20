@@ -36,7 +36,7 @@ def parse_shard(value: str) -> tuple[int, int]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Fineract BI Python ingestion engine")
-    parser.add_argument("command", choices=MODES, help="backfill | incremental | reconcile (delete detection)")
+    parser.add_argument("command", choices=MODES, help="reconcile detects deletes; repair re-extracts drifted rows")
     parser.add_argument("--source-id", action="append", dest="source_ids", help="Limit to source(s); repeatable")
     parser.add_argument("--shard", type=parse_shard, help="Process only registry shard INDEX/COUNT")
     parser.add_argument("--table", action="append", dest="tables", help="Limit to table(s); repeatable")

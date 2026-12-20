@@ -252,7 +252,7 @@ public class DeadLetterReplayCommandTest {
 
     private static OwnershipSnapshot ownership(String source, String table, Route.Target target) {
         OwnershipSnapshot.Entry entry = new OwnershipSnapshot.Entry(
-                target == Route.Target.PROD ? "KAFKA" : "PYTHON",
+                target == Route.Target.PROD || target == Route.Target.HOLD ? "KAFKA" : "PYTHON",
                 target == Route.Target.SHADOW ? "KAFKA" : null,
                 target == Route.Target.HOLD ? "PAUSED" : "STEADY",
                 1L);
@@ -269,7 +269,7 @@ public class DeadLetterReplayCommandTest {
             sources.put(src, new OwnershipSnapshot.SourceMeta("tenant-" + src, 0));
             for (String tbl : e.getValue()) {
                 OwnershipSnapshot.Entry entry = new OwnershipSnapshot.Entry(
-                        target == Route.Target.PROD ? "KAFKA" : "PYTHON",
+                        target == Route.Target.PROD || target == Route.Target.HOLD ? "KAFKA" : "PYTHON",
                         target == Route.Target.SHADOW ? "KAFKA" : null,
                         target == Route.Target.HOLD ? "PAUSED" : "STEADY",
                         1L);

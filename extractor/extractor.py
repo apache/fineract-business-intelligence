@@ -32,7 +32,7 @@ from controlplane.contract import Contract, TableContract, load_contract
 from controlplane.db import PgConfig, connect, quote_ident, source_pg_config, warehouse_config_from_env
 from controlplane.ownership import Action, CutoverState, Engine, Ownership, TransitionRequest
 from controlplane.ownership_repo import OwnershipRepository
-from controlplane.reconcile import source_vs_warehouse
+from controlplane.reconcile import RepairScope, source_vs_warehouse
 from controlplane.registry import SourceRecord, SourceRegistry
 from extractor.config import EnvSourceBootstrap, ExtractSettings, warehouse_config
 from extractor.replica_lag_check import ensure_replica_safe
@@ -41,7 +41,7 @@ from extractor.watermark_manager import Watermark, WatermarkManager
 logger = logging.getLogger(__name__)
 
 FENCED_SQLSTATE = "FBI01"
-MODES = ("backfill", "incremental", "reconcile")
+MODES = ("backfill", "incremental", "reconcile", "repair")
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 STAGE_META_COLUMNS = (
     "_source_generation",
@@ -124,6 +124,16 @@ def in_null_cursor_phase(table: TableContract, start: Watermark | None) -> bool:
     return table.cursor_is_usable and (start is None or start.cursor_value is None)
 
 
+def _source_select(compat_schema: str, table: TableContract, exclude_pii: bool) -> str:
+    select = []
+    for c in table.columns:
+        if c.synthetic or (exclude_pii and c.pii):
+            select.append(f"CAST(NULL AS {c.type}) AS {quote_ident(c.name)}")
+        else:
+            select.append(quote_ident(c.name))
+    return f"SELECT {', '.join(select)} FROM {quote_ident(compat_schema)}.{quote_ident(table.table_name)}"
+
+
 def build_page_query(
     compat_schema: str,
     table: TableContract,
@@ -132,13 +142,7 @@ def build_page_query(
     exclude_pii: bool = False,
 ) -> tuple[str, tuple]:
     pk = quote_ident(table.primary_key)
-    select = []
-    for c in table.columns:
-        if c.synthetic or (exclude_pii and c.pii):
-            select.append(f"CAST(NULL AS {c.type}) AS {quote_ident(c.name)}")
-        else:
-            select.append(quote_ident(c.name))
-    base = f"SELECT {', '.join(select)} FROM {quote_ident(compat_schema)}.{quote_ident(table.table_name)}"
+    base = _source_select(compat_schema, table, exclude_pii)
     last_pk = start.last_pk if start and start.last_pk is not None else -(2**63)
     if table.cursor_is_usable:
         cur = quote_ident(table.python_cursor)
@@ -231,7 +235,7 @@ class SourceExtractor:
                     outcome.tables.append(self._process(src, wh, watermarks, a, mode))
             finally:
                 src.close()
-            if any(t.status == "fenced" for t in outcome.tables):
+            if any(t.status != "ok" for t in outcome.tables):
                 outcome.status = "partial"
             self._pipeline_state(wh, run_id, mode, outcome.status, outcome)
             return outcome
@@ -266,6 +270,11 @@ class SourceExtractor:
         self, src, wh, watermarks: WatermarkManager, a: Assignment, mode: str, out: TableOutcome
     ) -> TableOutcome:
         try:
+            if mode == "repair":
+                self._repair_rows(src, wh, a, out)
+                if out.rows_applied:
+                    self._record_progress(wh, a, out)
+                return out
             if mode == "backfill":
                 watermarks.reset(a.table.table_name, a.target)
                 wh.commit()
@@ -373,6 +382,49 @@ class SourceExtractor:
         applied = sum(int(r[1]) for r in results)
         deleted = sum(int(r[2]) for r in results)
         return applied, deleted
+
+    def _repair_rows(self, src, wh, a: Assignment, out: TableOutcome) -> None:
+        t = a.table
+        result = source_vs_warehouse(
+            src,
+            wh,
+            self.source.source_id,
+            self.source.compat_schema,
+            t,
+            bucket_size=self.settings.reconcile_bucket_size,
+            warehouse_schema="raw" if a.target == "prod" else "raw_shadow",
+            repair=RepairScope(self.source.tenant_id, self.settings.reconcile_repair_limit, self.settings.exclude_pii),
+        )
+        keys = result.repair_keys
+        select = _source_select(self.source.compat_schema, t, self.settings.exclude_pii)
+        pk = quote_ident(t.primary_key)
+        cursor_idx = t.column_names.index(t.python_cursor) if t.cursor_is_usable else None
+        for i in range(0, len(keys), self.settings.page_size):
+            cur = src.cursor()
+            cur.execute(f"{select} WHERE {pk} = ANY(%s)", (keys[i : i + self.settings.page_size],))
+            rows = cur.fetchall()
+            out.rows_read += len(rows)
+            if rows:
+                applied, _ = self._write_page(wh, a, rows, cursor_idx, op="u")
+                wh.commit()
+                out.rows_applied += applied
+        truncated = result.details.get("drilldown_truncated", False)
+        skipped = len(keys) - out.rows_read
+        unapplied = out.rows_read - out.rows_applied
+        if truncated or skipped or unapplied:
+            out.status = "partial"
+            out.detail = f"repair truncated={truncated}, missing_on_read={skipped}, unapplied={unapplied}"
+        logger.info(
+            "[%s] %s -> %s: repair compared=%s candidates=%s applied=%s missing=%s truncated=%s",
+            self.source.source_id,
+            t.table_name,
+            a.target,
+            result.compared_rows,
+            len(keys),
+            out.rows_applied,
+            skipped,
+            truncated,
+        )
 
     def _reconcile_deletes(self, src, wh, a: Assignment, out: TableOutcome) -> None:
         t = a.table
@@ -540,7 +592,7 @@ def run_sources(
     settings = settings or ExtractSettings.from_env()
     contract = load_contract()
     wh_cfg = warehouse_config()
-    boot = EnvSourceBootstrap.from_env()
+    boot = EnvSourceBootstrap.from_env() if mode != "repair" else None
     if boot and (not source_ids or boot.source_id in source_ids) and (shard is None or shard[0] == 0):
         control = connect(warehouse_config_from_env("fbi-python-engine-bootstrap"))
         try:
