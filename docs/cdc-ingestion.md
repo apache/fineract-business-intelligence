@@ -207,6 +207,55 @@ Copy `.env.example` to `.env`. Besides the database passwords it now needs `AIRF
 
 **Upgrading an existing environment.** Role creation runs only when the warehouse volume is first created. On an existing warehouse, as the admin role: re-apply `warehouse/schema/platform.sql`, create the engine role with the grants in `docker/postgres-warehouse/initdb/002_create_warehouse_roles.sh`, run `GRANT fbi_control_plane TO analytics_loader`, and run `UPDATE meta.source_registry SET secret_ref = 'env:FBI_SRC_DEMO_PASSWORD' WHERE secret_ref = 'env:FINERACT_CDC_PASSWORD'` (and rename the variable wherever you set it). Then recreate `connect` and `sink` and run one `dbt build --full-refresh` (the client hash key and the mart cursors are new). `SELECT meta.scrub_pii()` (admin only) clears date-of-birth values loaded before PII exclusion was switched on.
 
+**Upgrading for the Pipeline Health dashboard.** `compose.yaml` requires `WAREHOUSE_MONITOR_PASSWORD` for both `warehouse` and `superset` (`WAREHOUSE_MONITOR_USER` defaults to `analytics_monitor`, and `SUPERSET_WAREHOUSE_MONITOR_URI` is derived automatically from `WAREHOUSE_MONITOR_USER`, `WAREHOUSE_MONITOR_PASSWORD`, and `WAREHOUSE_DB_NAME`). Because init scripts do not re-run on an existing warehouse volume, substitute your values for `WAREHOUSE_ADMIN_USER` (default `analytics_admin`), `WAREHOUSE_DB_NAME` (default `analytics`), and `WAREHOUSE_MONITOR_USER` (default `analytics_monitor`) if customized:
+
+1. Generate a hex password (avoids SQL quotes and URI-reserved characters) and add it to `.env`:
+   ```powershell
+   python -c "import secrets; print(secrets.token_hex(24))"
+   ```
+   Add `WAREHOUSE_MONITOR_PASSWORD=<generated value>` (and optionally `WAREHOUSE_MONITOR_USER=analytics_monitor`) to `.env`. If you use a custom password containing URI-reserved characters (`@`, `:`, `/`, `?`, `#`, `%`), set an explicit URL-encoded `SUPERSET_WAREHOUSE_MONITOR_URI` in `.env` as well.
+2. Start (or recreate) `warehouse` so the new environment variables are loaded whether the container was running or stopped, and wait until PostgreSQL is healthy and accepting connections (existing volumes and data are preserved):
+   ```powershell
+   docker compose up -d --wait warehouse
+   docker compose exec warehouse sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+   ```
+   Proceed only after `pg_isready` reports `accepting connections`.
+3. Re-apply `warehouse/schema/access_control.sql` as the warehouse admin (idempotent; safe to run before the monitor role exists, creates the four `meta.pipeline_*()` functions, and revokes `PUBLIC` execution):
+   ```powershell
+   docker compose exec -T warehouse sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /warehouse-schema/access_control.sql'
+   ```
+4. Create or update the monitor role and apply only its least-privilege grants from `docker/postgres-warehouse/initdb/002_create_warehouse_roles.sh`. This uses `psql`'s `\getenv` (PostgreSQL 15+) so credentials are read from the container environment rather than passed as command-line arguments, and avoids re-running the full init script (which also resets existing `loader`, `engine`, and `reader` roles):
+   ```powershell
+   @'
+   \getenv monitor_user WAREHOUSE_MONITOR_USER
+   \getenv monitor_password WAREHOUSE_MONITOR_PASSWORD
+   \getenv db_name POSTGRES_DB
+   SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'monitor_user', :'monitor_password')
+   WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'monitor_user') \gexec
+   SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L', :'monitor_user', :'monitor_password') \gexec
+   SELECT format('GRANT CONNECT ON DATABASE %I TO %I', :'db_name', :'monitor_user') \gexec
+   SELECT format('GRANT USAGE ON SCHEMA meta TO %I', :'monitor_user') \gexec
+   SELECT format('REVOKE ALL ON ALL TABLES IN SCHEMA meta FROM %I', :'monitor_user') \gexec
+   SELECT format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA meta FROM %I', :'monitor_user') \gexec
+   SELECT format(
+       'GRANT EXECUTE ON FUNCTION '
+       'meta.pipeline_table_freshness(), '
+       'meta.pipeline_engine_ownership(), '
+       'meta.pipeline_dead_lettered_hourly(), '
+       'meta.pipeline_rows_applied_minute() TO %I',
+       :'monitor_user'
+   ) \gexec
+   SELECT format('REVOKE ALL ON SCHEMA raw, raw_shadow, raw_views, staging, intermediate, analytics FROM %I', :'monitor_user') \gexec
+   '@ | docker compose exec -T warehouse sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+   ```
+   Repeating steps 3 and 4 with the same `.env` values is safe; changing `WAREHOUSE_MONITOR_PASSWORD` intentionally updates the role password, so always complete step 5 afterward to keep PostgreSQL and Superset synchronized.
+5. Recreate `superset` and wait for its healthcheck so it picks up `SUPERSET_WAREHOUSE_MONITOR_URI`, then refresh Superset assets if Superset was already initialized:
+   ```powershell
+   docker compose up -d --wait superset
+   docker compose exec superset bash /workspace/docker/superset/refresh_superset_assets.sh
+   ```
+6. Verify that `WAREHOUSE_MONITOR_USER` can execute all four `meta.pipeline_*()` functions, receives `permission denied` on direct `SELECT` against `meta` and `analytics` objects, and that a Superset admin can open `/superset/dashboard/pipeline-health-dashboard/`.
+
 **Add the CDC stack**
 
 ```powershell
@@ -699,6 +748,19 @@ The slowest stage sets the speed, and it is usually the warehouse. For regional 
 | Is it keeping up? | Consumer lag |
 | Is it fresh? | Seconds since the last write; source-commit to warehouse delay |
 | Is it right? | Dead letters, completeness audit, checksum comparison |
+
+### Admin-only Pipeline Health dashboard (Superset)
+
+Superset bootstrap (`docker/superset/bootstrap_superset_assets.py`) automatically creates an admin-only **Pipeline Health Dashboard** (`slug: pipeline-health-dashboard`). It reads from `meta` without introducing a separate metrics server or alerting system.
+
+- **Admin-only visibility:** `DASHBOARD_RBAC` is enabled in `docker/superset/superset_config.py` and the dashboard is restricted to the Superset `Admin` role. Non-admin users (such as `Gamma` branch managers) cannot discover the dashboard in listings, open it by direct URL, or query its datasets and charts.
+- **Dedicated warehouse connection:** The dashboard's datasets use a dedicated **Pipeline Health Warehouse** connection (`WAREHOUSE_MONITOR_USER`, excluded from SQL Lab with `expose_in_sqllab=False`) that only has `EXECUTE` on four narrow `SECURITY DEFINER` reporting functions in `warehouse/schema/access_control.sql` (`meta.pipeline_table_freshness()`, `meta.pipeline_engine_ownership()`, `meta.pipeline_dead_lettered_hourly()`, `meta.pipeline_rows_applied_minute()`). Direct `SELECT` on `meta` tables/views remains blocked for both `WAREHOUSE_MONITOR_USER` and `WAREHOUSE_READER_USER`.
+- **Charts:**
+  1. **Table Freshness:** `source_id`, `table_name`, `target`, `engine`, `seconds_since_last_apply`, `rows_applied`, `last_source_ts`, and `last_applied_at` from `meta.ingestion_ownership` (`engine <> 'NONE'`) left-joined with `meta.v_table_freshness` (keeping `target` visible and preserving `NULL` freshness values). Sorted by `seconds_since_last_apply` descending (PostgreSQL `NULLS FIRST`, so missing-progress tables appear at the top followed by the stalest tables). `last_source_ts` shows the latest source-side timestamp recorded in `meta.ingestion_progress` (`NULL` if unavailable), `last_applied_at` shows when the warehouse last applied a batch, and `seconds_since_last_apply` shows elapsed seconds since `last_applied_at` (the chart displays both timestamps rather than a computed source-to-warehouse delay column).
+  2. **Engine Ownership by Source & Table:** Narrow projection of `meta.ingestion_ownership` (`source_id`, `table_name`, `engine`, `shadow_engine`, `cutover_state`, `updated_at`).
+  3. **Dead-lettered Events per Hour:** `meta.ingestion_audit.minute_bucket` truncated to hourly buckets (`hour_bucket`) with `SUM(events_dead_lettered)` and default rolling window `168 hours ago : now` (~168 hourly buckets) (bar chart, **Kafka sink only**).
+  4. **Rows Applied per Minute:** `meta.ingestion_audit.minute_bucket` with `SUM(rows_applied)` and default rolling window `24 hours ago : now` (~1,440 minute buckets, staying within the 5,000-row chart limit even with 7-day audit retention) (line chart, **Kafka sink only**).
+- **Kafka-only scope of audit charts:** Only the Kafka sink's `ProgressReporter` writes to `meta.ingestion_audit`; the Python extractor writes to `meta.ingestion_progress` and does not populate `meta.ingestion_audit`. In Python-only deployments, **Dead-lettered Events per Hour** and **Rows Applied per Minute** legitimately appear empty and do not by themselves indicate an ingestion failure. In mixed-engine deployments, these two charts reflect Kafka activity only and must not be interpreted as total ingestion activity across engines. Use **Table Freshness** and **Engine Ownership by Source & Table** to inspect Python-owned tables.
 
 **Running**
 

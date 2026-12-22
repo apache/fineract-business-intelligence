@@ -1,0 +1,5 @@
+{
+  "dashboard_title": "Pipeline Health Dashboard",
+  "slug": "pipeline-health-dashboard",
+  "description": "Admin-only ingestion pipeline health: table freshness by source and target, engine ownership per source and table, hourly dead-lettered events, and per-minute rows applied."
+}
