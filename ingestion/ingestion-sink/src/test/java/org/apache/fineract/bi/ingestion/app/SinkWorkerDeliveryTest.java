@@ -75,6 +75,7 @@ public class SinkWorkerDeliveryTest {
         final List<Collection<PartitionOffset>> offsets = new ArrayList<>();
         final List<Collection<SkipCheck>> skips = new ArrayList<>();
         Map<ReplayIdentity, ReplayOutcome> replayOutcomesToReturn = Map.of();
+        List<WarehouseWriter.Applied> appliedToReturn;
         java.util.function.Consumer<List<Long>> before = ids -> { };
 
         @Override
@@ -88,7 +89,11 @@ public class SinkWorkerDeliveryTest {
             batches.add(ids);
             offsets.add(new ArrayList<>(offs));
             skips.add(new ArrayList<>(skip));
-            return new BatchWriter.WriteResult(List.of(), replayOutcomesToReturn);
+            List<WarehouseWriter.Applied> applied = new ArrayList<>();
+            for (RoutedEvent event : events) {
+                applied.add(new WarehouseWriter.Applied(event.event().table(), event.route().stageTarget(), 1, 0));
+            }
+            return new BatchWriter.WriteResult(appliedToReturn == null ? applied : appliedToReturn, replayOutcomesToReturn);
         }
 
         @Override
@@ -711,6 +716,22 @@ public class SinkWorkerDeliveryTest {
 
         assertThat(metrics.registry().counter("fbi_sink_events_total", "table", "batch_job_instance", "outcome", "applied").count())
                 .isEqualTo(2.0);
+    }
+
+    @Test
+    public void rejectedWarehouseRowsDoNotIncreaseAppliedMetric() {
+        View view = new View(snapshot("STEADY", "KAFKA"));
+        writer.appliedToReturn = List.of();
+        SinkWorker w = worker(view, Map.of());
+        w.enqueue(record(P0, 0, "bank-a", 1));
+
+        Map<TopicPartition, OffsetAndMetadata> commit = w.processWithRetry(consumer);
+
+        assertThat(commit.get(P0).offset()).isEqualTo(1L);
+        assertThat(metrics.registry().counter("fbi_sink_events_total", "table", "batch_job_instance", "outcome", "applied").count())
+                .isZero();
+        assertThat(metrics.registry().counter("fbi_sink_events_total", "table", "batch_job_instance", "outcome", "skipped").count())
+                .isEqualTo(1.0);
     }
 
     @Test
