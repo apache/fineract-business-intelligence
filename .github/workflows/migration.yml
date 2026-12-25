@@ -25,13 +25,15 @@ on:
     paths:
       - migration/postgresql/**
       - .github/workflows/migration.yml
+  schedule:
+    - cron: '23 2 * * 1'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -41,13 +43,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fineract: ['1.16.1', develop]
+        fineract: ${{ fromJSON(github.event_name == 'schedule' && '["develop"]' || '["1.16.1","develop"]') }}
+        source: ${{ fromJSON(github.event_name == 'schedule' && '["mysql"]' || '["mariadb"]') }}
     defaults:
       run:
         working-directory: migration/postgresql
         shell: bash
     env:
       RELEASE: ${{ matrix.fineract }}
+      SOURCE_ENGINE: ${{ matrix.source }}
+      MYSQL_JOBS: 'false'
       MARIADB_JOBS: 'false'
       SOURCE_CLIENT: docker exec -i -e MYSQL_PWD pgmig-mariadb mariadb --skip-ssl-verify-server-cert
       TARGET_CLIENT: docker exec -i -e PGPASSWORD -e PGOPTIONS pgmig-postgres psql
@@ -68,10 +73,19 @@ jobs:
           path: migration/postgresql/downloads/apache-fineract-bin-1.16.1.tar.gz
           key: fineract-1.16.1-${{ hashFiles('migration/postgresql/scripts/ci_install.sh') }}
 
+      - name: Pin the current develop build for both databases
+        if: matrix.fineract == 'develop'
+        run: |
+          docker pull apache/fineract:develop
+          image=$(docker image inspect --format '{{index .RepoDigests 0}}' apache/fineract:develop)
+          [[ "$image" =~ ^apache/fineract@sha256:[0-9a-f]{64}$ ]]
+          echo "FINERACT_DEVELOP_TAG=develop@${image#*@}" >> "$GITHUB_ENV"
+          echo "Fineract develop ($SOURCE_ENGINE): $image" | tee image.txt >> "$GITHUB_STEP_SUMMARY"
+
       - name: Verify and install migration dependencies
         run: bash scripts/ci_install.sh "$RELEASE"
 
-      - name: Start MariaDB, Fineract and PostgreSQL
+      - name: Start source, Fineract and PostgreSQL
         run: |
           umask 077
           : > .env
@@ -87,9 +101,16 @@ jobs:
             export COMPOSE_FILE=compose.yaml:compose.develop.yaml
             echo "COMPOSE_FILE=$COMPOSE_FILE" >> "$GITHUB_ENV"
           fi
+          if [[ "$SOURCE_ENGINE" == mysql ]]; then
+            install -m 0644 tools/apache-seatunnel-3.1.0/lib/mysql-connector-j-9.7.0.jar downloads/
+            export COMPOSE_PROFILES=mysql
+            echo "COMPOSE_PROFILES=mysql" >> "$GITHUB_ENV"
+            echo "SOURCE_PORT=3307" >> "$GITHUB_ENV"
+            echo "SOURCE_CLIENT=docker run --rm -i --network host -e MYSQL_PWD mysql:8.4 mysql" >> "$GITHUB_ENV"
+          fi
           mkdir -p data
-          docker compose up -d --wait --wait-timeout 180 mariadb postgres
-          docker compose up -d fineract-mariadb
+          docker compose up -d --wait --wait-timeout 180 "$SOURCE_ENGINE" postgres
+          docker compose up -d "fineract-$SOURCE_ENGINE"
 
       - name: Initialize PostgreSQL with the same Fineract release
         timeout-minutes: 10
@@ -104,7 +125,7 @@ jobs:
         timeout-minutes: 10
         run: |
           python3 -I scripts/ci_seed.py
-          docker compose stop fineract-mariadb
+          docker compose stop "fineract-$SOURCE_ENGINE"
           bash scripts/ci_second_tenant.sh
 
       - name: Copy and reconcile all tenants and the tenant store
@@ -119,15 +140,26 @@ jobs:
           test -s out/reconciliation-tenants.md
 
       - name: Check negative reconciliation cases and source pre-flight
+        if: matrix.source == 'mariadb'
         timeout-minutes: 10
         run: SEATUNNEL_JAVA_HOME="$JAVA_HOME_17_X64" python3 -I scripts/ci_negative.py
+
+      - name: Record the pinned build in reconciliation reports
+        if: always() && matrix.fineract == 'develop'
+        run: |
+          for report in out/reconciliation*.md out/fineract_second/reconciliation.md; do
+            if [[ -f "$report" ]]; then
+              printf '\n%s\n' "$(cat image.txt)" >> "$report"
+            fi
+          done
 
       - name: Upload reconciliation reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: reconciliation-${{ matrix.fineract }}
+          name: reconciliation-${{ matrix.fineract }}-${{ matrix.source }}
           path: |
+            migration/postgresql/image.txt
             migration/postgresql/out/reconciliation.md
             migration/postgresql/out/fineract_second/reconciliation.md
             migration/postgresql/out/reconciliation-tenants.md
