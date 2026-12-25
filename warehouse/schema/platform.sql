@@ -1236,8 +1236,18 @@ AS $$
         || ARRAY['_source_generation', '_source_lsn', '_source_ts', '_op', '_unavailable', '_owner_epoch', '_target']
 $$;
 
-DROP FUNCTION IF EXISTS meta.apply_staged_batch(TEXT, TEXT);
-CREATE FUNCTION meta.apply_staged_batch(p_table TEXT, p_engine TEXT)
+DO $$
+BEGIN
+    IF to_regprocedure('meta.apply_staged_batch(text,text)') IS NOT NULL
+       AND pg_get_function_result(to_regprocedure('meta.apply_staged_batch(text,text)'))
+           IS DISTINCT FROM 'TABLE(target text, rows_applied bigint, rows_deleted bigint, source_id text, '
+                   || 'max_source_ts timestamp with time zone, max_source_lsn bigint)' THEN
+        DROP FUNCTION meta.apply_staged_batch(TEXT, TEXT);
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION meta.apply_staged_batch(p_table TEXT, p_engine TEXT)
 RETURNS TABLE (target TEXT, rows_applied BIGINT, rows_deleted BIGINT, source_id TEXT,
                max_source_ts TIMESTAMPTZ, max_source_lsn BIGINT)
 LANGUAGE plpgsql
