@@ -60,7 +60,9 @@ def main(argv: list[str] | None = None) -> int:
         tables=set(args.tables) if args.tables else None,
     )
     print(json.dumps(results, indent=2, default=str))
-    return 1 if any(r["status"] == "failed" for r in results) else 0
+    return 1 if any(
+        r["status"] == "failed" or (args.command == "repair" and r["status"] == "partial") for r in results
+    ) else 0
 
 
 if __name__ == "__main__":
