@@ -72,7 +72,12 @@ def main():
     status, result = api.call("GET", path)
     if status != 200 or result["summary"]["accountBalance"] != 123.45:
         sys.exit("Unexpected seeded savings balance")
+    print(account)
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--deposit":
+        post(f"savingsaccounts/{int(sys.argv[2])}/transactions?command=deposit",
+             transactionDate="15 January 2024", transactionAmount=1, paymentTypeId=1)
+    else:
+        main()

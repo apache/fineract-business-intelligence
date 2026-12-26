@@ -59,6 +59,8 @@ tar xzf "downloads/$archive" -C tools
 home=tools/apache-seatunnel-3.1.0
 jar "$home/connectors" org/apache/seatunnel/connector-jdbc/3.1.0/connector-jdbc-3.1.0.jar \
   ad8ad6d5a8bd1eb77e414e38e87596399fde7d1a08cf8d28b85730d7f1406653
+jar "$home/connectors" org/apache/seatunnel/connector-cdc-mysql/3.1.0/connector-cdc-mysql-3.1.0.jar \
+  78eadf302adb6c6ce2f7cf2e39d252983c408b758efb98cebdda5da5adcd6503
 jar "$home/lib" com/mysql/mysql-connector-j/9.7.0/mysql-connector-j-9.7.0.jar \
   0353648eaa1c91e0f4020c959abf756bc866ffd583df22ae6b6f6e0cbd43eb44
 jar "$home/lib" org/postgresql/postgresql/42.7.13/postgresql-42.7.13.jar \

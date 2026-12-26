@@ -39,12 +39,12 @@ concurrency:
 jobs:
   migrate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
         fineract: ${{ fromJSON(github.event_name == 'schedule' && '["develop"]' || '["1.16.1","develop"]') }}
-        source: ${{ fromJSON(github.event_name == 'schedule' && '["mysql"]' || '["mariadb"]') }}
+        source: ${{ fromJSON(github.event_name == 'schedule' && '["mysql","mariadb"]' || '["mariadb"]') }}
     defaults:
       run:
         working-directory: migration/postgresql
@@ -121,14 +121,25 @@ jobs:
           }
           scripts/save_report_sql.sh
 
-      - name: Seed savings through Fineract and prepare a second tenant
+      - name: Seed savings through Fineract
         timeout-minutes: 10
         run: |
-          python3 -I scripts/ci_seed.py
+          mkdir -p out
+          python3 -I scripts/ci_seed.py > out/account-id
+
+      - name: Interrupt CDC under traffic, resume, cut over and roll back
+        if: github.event_name == 'schedule' && matrix.source == 'mariadb'
+        timeout-minutes: 35
+        run: SEATUNNEL_JAVA_HOME="$JAVA_HOME_17_X64" bash scripts/ci_cdc.sh "$(cat out/account-id)"
+
+      - name: Prepare second tenant for offline copy
+        if: github.event_name != 'schedule' || matrix.source == 'mysql'
+        run: |
           docker compose stop "fineract-$SOURCE_ENGINE"
           bash scripts/ci_second_tenant.sh
 
       - name: Copy and reconcile all tenants and the tenant store
+        if: github.event_name != 'schedule' || matrix.source == 'mysql'
         timeout-minutes: 20
         run: |
           SEATUNNEL_JAVA_HOME="$JAVA_HOME_17_X64" scripts/copy_all_tenants.sh
@@ -140,14 +151,14 @@ jobs:
           test -s out/reconciliation-tenants.md
 
       - name: Check negative reconciliation cases and source pre-flight
-        if: matrix.source == 'mariadb'
+        if: github.event_name != 'schedule' && matrix.source == 'mariadb'
         timeout-minutes: 10
         run: SEATUNNEL_JAVA_HOME="$JAVA_HOME_17_X64" python3 -I scripts/ci_negative.py
 
       - name: Record the pinned build in reconciliation reports
         if: always() && matrix.fineract == 'develop'
         run: |
-          for report in out/reconciliation*.md out/fineract_second/reconciliation.md; do
+          for report in out/reconciliation*.md out/fineract_second/reconciliation.md out/rollback/reconciliation.md; do
             if [[ -f "$report" ]]; then
               printf '\n%s\n' "$(cat image.txt)" >> "$report"
             fi
@@ -161,6 +172,7 @@ jobs:
           path: |
             migration/postgresql/image.txt
             migration/postgresql/out/reconciliation.md
+            migration/postgresql/out/rollback/reconciliation.md
             migration/postgresql/out/fineract_second/reconciliation.md
             migration/postgresql/out/reconciliation-tenants.md
           if-no-files-found: error
