@@ -153,6 +153,19 @@ They do not modify existing mart data. To run only these regressions:
 pytest tests/integration/test_delinquency_latest_snapshot.py -v
 ```
 
+`tests/integration/test_repayment_latest_date.py` verifies that the latest
+Repayment dataset selects the newest date with a repayment or a due installment,
+so a day with only recoveries does not empty the dashboard cards.
+
+The dbt test `assert_recoveries_match_transactions` compares recoveries in
+`mart_repayment_behavior` with the staged transactions. A warehouse built before
+this test existed needs one full refresh of the mart, because incremental builds
+only recompute dates that changed:
+
+```bash
+docker compose exec dbt dbt build --full-refresh --select mart_repayment_behavior
+```
+
 ---
 
 ## 5. Code Quality — Linters

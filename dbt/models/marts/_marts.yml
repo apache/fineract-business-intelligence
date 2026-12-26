@@ -339,4 +339,5 @@ models:
         description: >
           Cash collected on written-off loans via RECOVERY_REPAYMENT
           transactions (transaction_type_enum=8).  Non-zero only when the
-          institution partially recovers a charged-off loan.
+          institution partially recovers a charged-off loan.  A recovery with
+          no repayment or due installment that day still gets its own row.

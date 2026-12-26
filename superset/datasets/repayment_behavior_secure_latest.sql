@@ -20,6 +20,7 @@ where (m.source_id, m.reporting_date) in (
     select source_id, max(reporting_date)
     from analytics.mart_repayment_behavior
     where reporting_date <= current_date
+      and (repayment_transaction_count > 0 or total_installments_due > 0)
     group by source_id
 )
 and (
