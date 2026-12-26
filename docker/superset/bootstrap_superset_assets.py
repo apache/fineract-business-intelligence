@@ -628,6 +628,7 @@ def create_portfolio_assets(owner, database: Database) -> None:
 
 
 def create_repayment_assets(owner, database: Database) -> None:
+    payers_expr = "COUNT(DISTINCT CASE WHEN repayment_transaction_count > 0 THEN client_hash END)"
     eff_expr = "SUM(actual_collected_amount)/NULLIF(SUM(contractually_due_amount),0)"
 
     all_ds = ensure_dataset(
@@ -661,8 +662,8 @@ def create_repayment_assets(owner, database: Database) -> None:
             "subheader": "Total payment events (one borrower can have multiple)",
         }, owner),
         ensure_chart("Repaying Borrowers KPI", "big_number_total", lat_ds, {
-            "metric": adhoc_metric("Borrowers", "COUNT(DISTINCT client_hash)"),
-            "metrics": [adhoc_metric("Borrowers", "COUNT(DISTINCT client_hash)")],
+            "metric": adhoc_metric("Borrowers", payers_expr),
+            "metrics": [adhoc_metric("Borrowers", payers_expr)],
             "number_format": ",d",
             "subheader": "Unique clients who made a payment (not loan count)",
         }, owner),
