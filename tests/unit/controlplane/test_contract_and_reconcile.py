@@ -20,7 +20,12 @@ from pathlib import Path
 
 import pytest
 
-from controlplane.reconcile import ReconciliationResult, source_row_expression, warehouse_row_expression
+from controlplane.reconcile import (
+    ReconciliationResult,
+    source_row_expression,
+    source_vs_warehouse,
+    warehouse_row_expression,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 IDENT = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
@@ -78,3 +83,44 @@ def test_row_expressions_cast_both_sides_to_contract_types(contract):
 def test_reconciliation_pass_threshold(mismatch, left, right, limit, passed):
     r = ReconciliationResult("s", "t", "shadow_vs_prod", 100, mismatch, left, right)
     assert r.passed(limit) is passed
+
+
+def test_keys_only_reconciliation_detects_different_keys_with_equal_bucket_counts(contract):
+    """Equal bucket counts must not hide a stale warehouse primary key."""
+
+    class FakeConnection:
+        def __init__(self, responses):
+            self.responses = list(responses)
+
+        def cursor(self):
+            return self
+
+        def execute(self, sql, params=None):
+            pass
+
+        def fetchall(self):
+            return self.responses.pop(0)
+
+        def commit(self):
+            pass
+
+    table = contract.table("m_office")
+    source = FakeConnection([
+        [(0, 2, 23)],          # aggregate: 2 rows, sum of key hashes
+        [(101, 11), (102, 12)],
+    ])
+    warehouse = FakeConnection([
+        [(0, 2, 24)],          # same count, different key fingerprint
+        [(101, 11), (103, 13)],
+    ])
+
+    result = source_vs_warehouse(
+        source,
+        warehouse,
+        source_id="source-1",
+        source_schema="public",
+        contract=table,
+        keys_only=True,
+    )
+
+    assert result.details["missing_in_source_keys"] == [103]
