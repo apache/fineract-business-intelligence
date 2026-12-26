@@ -16,6 +16,8 @@
 with expected as (
     select
         t.source_id,
+        t.tenant_id,
+        l.currency_code,
         sum(t.amount) as recovery_amount
     from {{ ref('stg_m_loan_transaction') }} t
     inner join {{ ref('stg_m_loan') }} l
@@ -41,21 +43,29 @@ with expected as (
     where
         t.transaction_type_enum = 8
         and t.is_reversed = false
-    group by t.source_id
+    group by t.source_id, t.tenant_id, l.currency_code
 ),
 
 actual as (
     select
         source_id,
+        tenant_id,
+        currency_code,
         sum(recovery_repayment_amount) as recovery_amount
     from {{ ref('mart_repayment_behavior') }}
-    group by source_id
+    group by source_id, tenant_id, currency_code
 )
 
 select
     coalesce(e.source_id, a.source_id) as source_id,
+    coalesce(e.tenant_id, a.tenant_id) as tenant_id,
+    coalesce(e.currency_code, a.currency_code) as currency_code,
     e.recovery_amount as expected_amount,
     a.recovery_amount as actual_amount
 from expected e
-full outer join actual a on e.source_id = a.source_id
+full outer join actual a
+    on
+        e.source_id = a.source_id
+        and e.tenant_id = a.tenant_id
+        and e.currency_code = a.currency_code
 where abs(coalesce(e.recovery_amount, 0) - coalesce(a.recovery_amount, 0)) > 0.005
