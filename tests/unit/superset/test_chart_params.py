@@ -71,10 +71,12 @@ def test_repayment_kpis_have_non_empty_subheaders():
         assert match.group(1).strip() != ""
 
 
-def test_repaying_borrowers_kpi_counts_distinct_client_hash():
+def test_repaying_borrowers_kpi_counts_only_clients_with_a_repayment():
     block = _chart_block("Repaying Borrowers KPI")
 
-    assert "COUNT(DISTINCT client_hash)" in block
+    expected = "COUNT(DISTINCT CASE WHEN repayment_transaction_count > 0 THEN client_hash END)"
+    assert f'payers_expr = "{expected}"' in BOOTSTRAP_SOURCE
+    assert block.count("payers_expr") == 2
 
 
 def test_par_kpis_filter_to_all_portfolio_rollup():
