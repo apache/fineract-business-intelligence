@@ -199,7 +199,9 @@ def source_vs_warehouse(
         c.cursor().execute("SET TIME ZONE 'UTC'")
     pk = quote_ident(contract.primary_key)
     if keys_only:
-        src_expr = wh_expr = "0"
+        # Counts alone miss stale keys when a different key occupies the same bucket.
+        # Fingerprinting the primary keys forces those buckets to be drilled down.
+        src_expr = wh_expr = f"hashtextextended({pk}::text, 0)"
     else:
         wh_row = warehouse_row_expression(contract, repair.exclude_pii if repair else None)
         src_row = wh_row if repair else source_row_expression(
