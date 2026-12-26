@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 from typing import Any, Protocol
 
+PORTFOLIO_AMOUNT_FORMAT = ",.15~g"
+
 
 class _ChartLike(Protocol):
     id: int
@@ -39,6 +41,39 @@ def sql_filter(sql_expression: str) -> dict:
         "expressionType": "SQL",
         "sqlExpression": sql_expression,
     }
+
+
+def portfolio_currency_filter(dataset_id: int, chart_ids: list[int]) -> dict:
+    return {
+        "id": "NATIVE_FILTER-portfolio-health-currency",
+        "name": "Currency",
+        "description": "Amounts and ratios in Portfolio Health use the selected currency.",
+        "filterType": "filter_select",
+        "type": "NATIVE_FILTER",
+        "targets": [{"datasetId": dataset_id, "column": {"name": "currency_code"}}],
+        "controlValues": {
+            "multiSelect": False,
+            "enableEmptyFilter": True,
+            "defaultToFirstItem": True,
+            "inverseSelection": False,
+        },
+        "requiredFirst": True,
+        "defaultDataMask": {"extraFormData": {}, "filterState": {}},
+        "cascadeParentIds": [],
+        "scope": {"rootPath": ["ROOT_ID"], "excluded": []},
+        "chartsInScope": chart_ids,
+        "tabsInScope": [],
+    }
+
+
+def portfolio_amount_metric(label: str, expression: str) -> dict:
+    precision = (
+        "CASE WHEN COUNT(currency_decimal_places) = COUNT(*) "
+        "AND MIN(currency_decimal_places) = MAX(currency_decimal_places) "
+        "THEN MIN(currency_decimal_places) END"
+    )
+    value = f"({expression})::numeric"
+    return adhoc_metric(label, f"COALESCE(ROUND({value}, {precision}), {value})")
 
 
 def build_layout(
@@ -149,6 +184,7 @@ PORTFOLIO_COLUMNS: list[dict] = [
     {"name": "product_id",                      "type": "BIGINT"},
     {"name": "product_name",                    "type": "TEXT"},
     {"name": "currency_code",                   "type": "TEXT"},
+    {"name": "currency_decimal_places",         "type": "INTEGER"},
     {"name": "active_loan_count",               "type": "BIGINT"},
     {"name": "active_borrower_count",           "type": "BIGINT"},
     {"name": "gross_loan_portfolio",            "type": "NUMERIC"},

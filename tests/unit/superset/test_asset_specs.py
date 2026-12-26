@@ -32,6 +32,8 @@ from asset_specs import (  # noqa: E402
     PORTFOLIO_COLUMNS,
     REPAYMENT_COLUMNS,
     adhoc_metric,
+    portfolio_amount_metric,
+    portfolio_currency_filter,
     sql_filter,
 )
 
@@ -56,6 +58,31 @@ def test_sql_filter_uses_where_clause():
     assert result["clause"] == "WHERE"
     assert result["expressionType"] == "SQL"
     assert result["sqlExpression"] == "bucket_key = -1"
+
+
+def test_portfolio_currency_filter_requires_one_value_for_all_charts():
+    result = portfolio_currency_filter(12, [23, 24])
+
+    assert result["filterType"] == "filter_select"
+    assert result["targets"] == [{"datasetId": 12, "column": {"name": "currency_code"}}]
+    assert result["requiredFirst"] is True
+    assert result["controlValues"]["enableEmptyFilter"] is True
+    assert result["controlValues"]["multiSelect"] is False
+    assert result["controlValues"]["defaultToFirstItem"] is True
+    assert result["defaultDataMask"] == {"extraFormData": {}, "filterState": {}}
+    assert result["scope"] == {"rootPath": ["ROOT_ID"], "excluded": []}
+    assert result["chartsInScope"] == [23, 24]
+
+
+def test_portfolio_amount_uses_common_precision_or_the_unrounded_value():
+    result = portfolio_amount_metric("Principal", "SUM(gross_loan_portfolio)")
+
+    assert result["sqlExpression"] == (
+        "COALESCE(ROUND((SUM(gross_loan_portfolio))::numeric, CASE WHEN "
+        "COUNT(currency_decimal_places) = COUNT(*) "
+        "AND MIN(currency_decimal_places) = MAX(currency_decimal_places) "
+        "THEN MIN(currency_decimal_places) END), (SUM(gross_loan_portfolio))::numeric)"
+    )
 
 
 def test_delinquency_columns_have_no_duplicate_names():
