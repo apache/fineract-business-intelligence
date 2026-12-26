@@ -658,27 +658,26 @@ public final class SinkWorker implements Runnable {
             }
         }
         long nowMicros = System.currentTimeMillis() * 1_000L;
-        Map<String, long[]> perRoute = new HashMap<>();
         for (RoutedEvent w : writes) {
             ChangeEvent e = w.event();
             metrics.latencyMicros(nowMicros - e.sourceTsMicros());
-            long[] agg = perRoute.computeIfAbsent(
-                    e.sourceId() + '\u0000' + e.table() + '\u0000' + w.route().stageTarget(), k -> new long[] {0, 0, -1});
-            agg[0]++;
-            agg[1] = Math.max(agg[1], e.sourceTsMicros());
-            if (e.lsn() != null) {
-                agg[2] = Math.max(agg[2], e.lsn());
+        }
+        Map<String, Long> appliedByTable = new HashMap<>();
+        for (WarehouseWriter.Applied a : applied) {
+            appliedByTable.merge(a.table(), a.rows(), Long::sum);
+            if (a.sourceId() != null && a.maxSourceTs() != null) {
+                long sourceMicros = a.maxSourceTs().toInstant().getEpochSecond() * 1_000_000L
+                        + a.maxSourceTs().toInstant().getNano() / 1_000L;
+                progress.applied(a.sourceId(), a.table(), a.target(), a.rows(), sourceMicros, a.maxSourceLsn());
             }
         }
-        perRoute.forEach((k, v) -> {
-            String[] parts = k.split("\u0000", 3);
-            progress.applied(parts[0], parts[1], parts[2], v[0], v[1], v[2] >= 0 ? v[2] : null);
-        });
         perTable.forEach((table, v) -> {
-            metrics.events(table, "applied", v[1]);
-            metrics.events(table, "skipped", v[2]);
+            long appliedRows = appliedByTable.getOrDefault(table, 0L);
+            long skippedRows = v[2] + v[1] - appliedRows;
+            metrics.events(table, "applied", appliedRows);
+            metrics.events(table, "skipped", skippedRows);
             metrics.events(table, "dead_lettered", v[3]);
-            progress.audit(table, v[0], v[1], v[2], v[3]);
+            progress.audit(table, v[0], appliedRows, skippedRows, v[3]);
         });
         for (DeadLetterPublisher.DeadLetter d : letters) {
             metrics.deadLettered(d.reason(), 1);

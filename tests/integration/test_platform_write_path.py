@@ -159,7 +159,7 @@ def epoch(conn, sid) -> int:
     return o.epoch
 
 
-def stage(conn, sid, rows, engine="KAFKA", target="prod", owner_epoch=None, commit=True):
+def stage(conn, sid, rows, engine="KAFKA", target="prod", owner_epoch=None, commit=True, details=False):
     cur = conn.cursor()
     cur.execute("SELECT meta.create_stage_table(%s)", (TABLE,))
     ep = owner_epoch if owner_epoch is not None else epoch_in_tx(cur, sid)
@@ -169,8 +169,9 @@ def stage(conn, sid, rows, engine="KAFKA", target="prod", owner_epoch=None, comm
             "_unavailable, _owner_epoch, _target) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (sid, f"tenant-{sid}", r[0], r[1], r[2], r[3], r[4] if len(r) > 4 else None, ep, target),
         )
-    cur.execute("SELECT target, rows_applied, rows_deleted FROM meta.apply_staged_batch(%s, %s)", (TABLE, engine))
-    result = cur.fetchall()
+    columns = "target, rows_applied, rows_deleted, source_id" if details else "target, rows_applied, rows_deleted"
+    cur.execute(f"SELECT {columns} FROM meta.apply_staged_batch(%s, %s)", (TABLE, engine))
+    result = [tuple(row) for row in cur.fetchall()]
     if commit:
         conn.commit()
     return result
@@ -207,6 +208,46 @@ def test_cdc_ordering_guard_dedup_and_soft_deletes(conn, source):
     stage(conn, source, [(1, None, 300, "d")])
     stage(conn, source, [(1, "late", 250, "u")])
     assert rows(conn, source)[0] == (1, "v200", 300, True, "KAFKA")
+
+
+def test_applied_progress_excludes_stale_repeats_and_collapsed_events(conn, source):
+    assign(conn, source, Engine.KAFKA)
+    assert stage(conn, source, [(1, "new", 200, "u")], details=True) == [("prod", 1, 0, source)]
+    assert stage(conn, source, [(1, "old", 100, "u")], details=True) == []
+    assert stage(conn, source, [(1, "new", 200, "u")], details=True) == []
+    assert stage(conn, source, [(1, "next", 300, "u"), (1, "last", 400, "u")], details=True) == [
+        ("prod", 1, 0, source)
+    ]
+    assert rows(conn, source) == [(1, "last", 400, False, "KAFKA")]
+
+
+def test_applied_progress_is_attributed_to_each_source(conn, source):
+    other = f"it-{uuid.uuid4().hex[:10]}"
+    SourceRegistry(conn).upsert([SourceRecord(other, f"tenant-{other}", lifecycle_state="ACTIVE")])
+    OwnershipRepository(conn).ensure_rows(other, [TABLE])
+    conn.commit()
+    try:
+        assign(conn, source, Engine.KAFKA)
+        assign(conn, other, Engine.KAFKA)
+        cur = conn.cursor()
+        cur.execute("SELECT meta.create_stage_table(%s)", (TABLE,))
+        for sid in (source, other):
+            cur.execute(
+                f"INSERT INTO pg_temp.{STAGE} (source_id, tenant_id, job_instance_id, job_name, _source_lsn, "
+                "_op, _owner_epoch, _target) VALUES (%s, %s, 1, %s, 100, 'u', %s, 'prod')",
+                (sid, f"tenant-{sid}", sid, epoch_in_tx(cur, sid)),
+            )
+        cur.execute(
+            "SELECT source_id, rows_applied FROM meta.apply_staged_batch(%s, 'KAFKA') ORDER BY source_id", (TABLE,)
+        )
+        assert [tuple(row) for row in cur.fetchall()] == [(sid, 1) for sid in sorted((source, other))]
+        conn.commit()
+    finally:
+        conn.rollback()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM raw.raw_batch_job_instance WHERE source_id = %s", (other,))
+        conn.commit()
+        drop_source(other)
 
 
 def test_unchanged_toast_columns_keep_stored_values(conn, source):

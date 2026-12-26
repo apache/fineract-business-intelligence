@@ -816,6 +816,7 @@ docker compose --profile cdc exec sink bash -c "exec 3<>/dev/tcp/127.0.0.1/9404;
 
 - **Dead letters** should be 0. The `fbi.dlt.reason` header gives the reason: `UNKNOWN_SOURCE` (register the source first), `MALFORMED_JSON` or `TYPE_MISMATCH` (a data problem).
 - **Completeness audit:** consumed = applied + skipped + dead-lettered. Nothing vanishes silently.
+- In `meta.ingestion_audit`, `events_consumed` counts Kafka records, `rows_applied` counts warehouse rows actually written, and `rows_skipped` counts consumed records that did not result in an additional warehouse row. This includes records skipped by routing or because they were stale or repeated, as well as events for the same key that were superseded when batch deduplication merged them into one final row. For example, if three events for one key produce one saved row, the audit records one applied row and two skipped events. The `fbi_sink_events_total{outcome="applied"}` counter intentionally reports rows written, matching `fbi_sink_rows_written_total`; its existing name is retained for compatibility.
 - Sink counters: `fenced_retries_total` rises briefly during a switch (normal). `db_errors_total` rising means the warehouse is unreachable.
 - The checksum comparison (section 6.5) is the strongest proof.
 

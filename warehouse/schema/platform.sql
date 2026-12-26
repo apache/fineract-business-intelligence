@@ -1236,8 +1236,20 @@ AS $$
         || ARRAY['_source_generation', '_source_lsn', '_source_ts', '_op', '_unavailable', '_owner_epoch', '_target']
 $$;
 
+DO $$
+BEGIN
+    IF to_regprocedure('meta.apply_staged_batch(text,text)') IS NOT NULL
+       AND pg_get_function_result(to_regprocedure('meta.apply_staged_batch(text,text)'))
+           IS DISTINCT FROM 'TABLE(target text, rows_applied bigint, rows_deleted bigint, source_id text, '
+                   || 'max_source_ts timestamp with time zone, max_source_lsn bigint)' THEN
+        DROP FUNCTION meta.apply_staged_batch(TEXT, TEXT);
+    END IF;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION meta.apply_staged_batch(p_table TEXT, p_engine TEXT)
-RETURNS TABLE (target TEXT, rows_applied BIGINT, rows_deleted BIGINT)
+RETURNS TABLE (target TEXT, rows_applied BIGINT, rows_deleted BIGINT, source_id TEXT,
+               max_source_ts TIMESTAMPTZ, max_source_lsn BIGINT)
 LANGUAGE plpgsql
 AS $$
 DECLARE
@@ -1254,12 +1266,9 @@ DECLARE
     v_guard TEXT;
     v_dedup TEXT;
     v_log TEXT;
-    v_applied BIGINT;
-    v_deleted BIGINT;
     v_has_unavailable BOOLEAN;
     v_pk TEXT;
     v_rc BIGINT;
-    v_deleted2 BIGINT;
     v_merge_cols TEXT;
     v_unavail_expr TEXT;
     v_contrib_replay_expr TEXT;
@@ -1500,7 +1509,7 @@ BEGIN
             v_replay_upd_unavail := '';
         END IF;
 
-        EXECUTE format($q$
+        RETURN QUERY EXECUTE format($q$
             WITH dedup AS (%1$s)%10$s,
             eligible AS (
                 SELECT * FROM dedup
@@ -1523,19 +1532,25 @@ BEGIN
                     _ingest_engine = EXCLUDED._ingest_engine,
                     _is_deleted = EXCLUDED._is_deleted
                 WHERE %8$s
-                RETURNING t.*
+                RETURNING t.*, (old.source_id IS NULL OR
+                    (old._source_generation, old._source_lsn) IS DISTINCT FROM
+                    (new._source_generation, new._source_lsn)) AS _new_version
             )%11$s%9$s
-            SELECT COUNT(*), COUNT(*) FILTER (WHERE _is_deleted) FROM applied
+            SELECT $2::TEXT, COUNT(*)::BIGINT, COUNT(*) FILTER (WHERE a._is_deleted)::BIGINT,
+                   a.source_id, MAX(a._source_ts), MAX(a._source_lsn)
+            FROM applied a
+            WHERE $1 <> 'KAFKA' OR a._new_version
+            GROUP BY a.source_id
         $q$,
             v_dedup, v_schema, c.raw_table, v_cols, v_sel_cols, v_pk, v_set,
             format(v_guard, 'EXCLUDED'),
             CASE WHEN v_use_log THEN ', logged AS (' || v_log || ')' ELSE '' END,
             v_old_sql,
             v_replay_upd
-        ) INTO v_applied, v_deleted USING p_engine, v_target;
+        ) USING p_engine, v_target;
 
         IF v_has_unavailable THEN
-            EXECUTE format($q$
+            RETURN QUERY EXECUTE format($q$
                 WITH dedup AS (%1$s)%10$s,
                 ins AS (
                     INSERT INTO %2$I.%3$I AS t (
@@ -1547,7 +1562,7 @@ BEGIN
                     FROM dedup d
                     WHERE cardinality(d._unavailable) > 0
                     ON CONFLICT (source_id, tenant_id, %6$s) DO NOTHING
-                    RETURNING t.*
+                    RETURNING t.*, TRUE AS _new_version
                 ),
                 upd AS (
                     UPDATE %2$I.%3$I AS t
@@ -1562,19 +1577,23 @@ BEGIN
                     WHERE cardinality(d._unavailable) > 0
                       AND t.source_id = d.source_id AND t.tenant_id = d.tenant_id AND t.%6$s = d.%6$s
                       AND %8$s
-                    RETURNING t.*
+                    RETURNING t.*, (old.source_id IS NULL OR
+                        (old._source_generation, old._source_lsn) IS DISTINCT FROM
+                        (new._source_generation, new._source_lsn)) AS _new_version
                 ),
                 applied AS (SELECT * FROM ins UNION ALL SELECT * FROM upd)%11$s%9$s
-                SELECT COUNT(*), COUNT(*) FILTER (WHERE _is_deleted) FROM applied
+                SELECT $2::TEXT, COUNT(*)::BIGINT, COUNT(*) FILTER (WHERE a._is_deleted)::BIGINT,
+                       a.source_id, MAX(a._source_ts), MAX(a._source_lsn)
+                FROM applied a
+                WHERE $1 <> 'KAFKA' OR a._new_version
+                GROUP BY a.source_id
             $q$,
                 v_dedup, v_schema, c.raw_table, v_cols, v_sel_cols, v_pk, v_set_unavailable,
                 format(v_guard, 'd'),
                 CASE WHEN v_use_log THEN ', logged AS (' || v_log || ')' ELSE '' END,
                 v_old_sql,
                 v_replay_upd_unavail
-            ) INTO v_rc, v_deleted2 USING p_engine, v_target;
-            v_applied := v_applied + v_rc;
-            v_deleted := v_deleted + v_deleted2;
+            ) USING p_engine, v_target;
         END IF;
 
         IF p_engine = 'KAFKA' AND v_has_replays THEN
@@ -1614,12 +1633,6 @@ BEGIN
             END IF;
         END IF;
 
-        IF v_applied > 0 THEN
-            target := v_target;
-            rows_applied := v_applied;
-            rows_deleted := v_deleted;
-            RETURN NEXT;
-        END IF;
     END LOOP;
 END;
 $$;
