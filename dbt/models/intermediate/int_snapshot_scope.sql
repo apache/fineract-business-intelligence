@@ -32,7 +32,10 @@ loans as (
         loan_id,
         client_id,
         disbursedon_date,
-        coalesce(maturedon_date, current_date) as effective_maturity_date
+        case
+            when loan_status_id in (600, 601, 602) then coalesce(maturedon_date, current_date)
+            else current_date
+        end as last_open_date
     from {{ ref('stg_m_loan') }}
     where disbursedon_date is not null
 ),
@@ -129,7 +132,7 @@ scope_rows as (
         not w.full_rebuild
         and (
             fm.max_date is null
-            or (l.effective_maturity_date > fm.max_date and fm.max_date < current_date)
+            or (l.last_open_date > fm.max_date and fm.max_date < current_date)
         )
 )
 

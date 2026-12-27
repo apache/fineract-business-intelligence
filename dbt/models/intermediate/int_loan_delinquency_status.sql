@@ -34,7 +34,10 @@ loan_base as (
         l.product_id,
         l.currency_code,
         l.disbursedon_date,
-        coalesce(l.maturedon_date, current_date) as effective_maturity_date,
+        case
+            when l.loan_status_id in (600, 601, 602) then coalesce(l.maturedon_date, current_date)
+            else current_date
+        end as last_open_date,
         l.principal_disbursed_derived,
         l.total_expected_repayment_derived,
         l.is_npa,
@@ -61,34 +64,13 @@ date_spine as (
     )::date as snapshot_date
 ),
 
-loan_snapshots as materialized (
-    select
-        row_number() over () as snap_id,
-        lb.source_id,
-        lb.tenant_id,
-        ds.snapshot_date,
-        lb.loan_id,
-        lb.client_id,
-        lb.client_hash,
-        lb.office_id,
-        lb.product_id,
-        lb.currency_code,
-        lb.principal_disbursed_derived,
-        lb.total_expected_repayment_derived,
-        lb.is_npa
-    from loan_base lb
-    inner join date_spine ds
-        on
-            ds.snapshot_date >= greatest(lb.disbursedon_date, lb.from_date)
-            and ds.snapshot_date <= lb.effective_maturity_date
-),
-
 scoped_transactions as (
     select
         t.source_id,
         t.tenant_id,
         t.loan_id,
         t.loan_transaction_id,
+        t.transaction_type_enum,
         t.transaction_date,
         t.outstanding_loan_balance_derived,
         sum(
@@ -106,6 +88,44 @@ scoped_transactions as (
             and t.tenant_id = s.tenant_id
             and t.loan_id = s.loan_id
     where t.is_reversed = false
+),
+
+write_offs as (
+    select
+        source_id,
+        tenant_id,
+        loan_id,
+        max(transaction_date) as written_off_date
+    from scoped_transactions
+    where transaction_type_enum = 6
+    group by source_id, tenant_id, loan_id
+),
+
+loan_snapshots as materialized (
+    select
+        row_number() over () as snap_id,
+        lb.source_id,
+        lb.tenant_id,
+        ds.snapshot_date,
+        lb.loan_id,
+        lb.client_id,
+        lb.client_hash,
+        lb.office_id,
+        lb.product_id,
+        lb.currency_code,
+        lb.principal_disbursed_derived,
+        lb.total_expected_repayment_derived,
+        lb.is_npa
+    from loan_base lb
+    left join write_offs w
+        on
+            lb.source_id = w.source_id
+            and lb.tenant_id = w.tenant_id
+            and lb.loan_id = w.loan_id
+    inner join date_spine ds
+        on
+            ds.snapshot_date >= greatest(lb.disbursedon_date, lb.from_date)
+            and ds.snapshot_date <= coalesce(w.written_off_date, lb.last_open_date)
 ),
 
 installment_status as (
