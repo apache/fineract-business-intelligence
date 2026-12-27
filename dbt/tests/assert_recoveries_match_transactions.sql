@@ -17,8 +17,13 @@ with expected as (
     select
         t.source_id,
         t.tenant_id,
+        t.transaction_date as reporting_date,
+        c.office_id,
+        l.product_id,
         l.currency_code,
-        sum(t.amount) as recovery_amount
+        c.client_hash,
+        sum(t.amount) as expected_amount,
+        count(distinct t.loan_id) as expected_loans
     from {{ ref('stg_m_loan_transaction') }} t
     inner join {{ ref('stg_m_loan') }} l
         on
@@ -43,29 +48,47 @@ with expected as (
     where
         t.transaction_type_enum = 8
         and t.is_reversed = false
-    group by t.source_id, t.tenant_id, l.currency_code
+    group by 1, 2, 3, 4, 5, 6, 7
 ),
 
 actual as (
     select
         source_id,
         tenant_id,
+        reporting_date,
+        office_id,
+        product_id,
         currency_code,
-        sum(recovery_repayment_amount) as recovery_amount
+        client_hash,
+        sum(recovery_repayment_amount) as actual_amount,
+        sum(recovery_loan_count) as actual_loans
     from {{ ref('mart_repayment_behavior') }}
-    group by source_id, tenant_id, currency_code
+    where recovery_loan_count > 0 or recovery_repayment_amount <> 0
+    group by 1, 2, 3, 4, 5, 6, 7
 )
 
 select
     coalesce(e.source_id, a.source_id) as source_id,
     coalesce(e.tenant_id, a.tenant_id) as tenant_id,
+    coalesce(e.reporting_date, a.reporting_date) as reporting_date,
+    coalesce(e.office_id, a.office_id) as office_id,
+    coalesce(e.product_id, a.product_id) as product_id,
     coalesce(e.currency_code, a.currency_code) as currency_code,
-    e.recovery_amount as expected_amount,
-    a.recovery_amount as actual_amount
+    coalesce(e.client_hash, a.client_hash) as client_hash,
+    e.expected_amount,
+    a.actual_amount,
+    e.expected_loans,
+    a.actual_loans
 from expected e
 full outer join actual a
     on
         e.source_id = a.source_id
         and e.tenant_id = a.tenant_id
+        and e.reporting_date = a.reporting_date
+        and e.office_id = a.office_id
+        and e.product_id = a.product_id
         and e.currency_code = a.currency_code
-where abs(coalesce(e.recovery_amount, 0) - coalesce(a.recovery_amount, 0)) > 0.005
+        and e.client_hash = a.client_hash
+where
+    abs(coalesce(e.expected_amount, 0) - coalesce(a.actual_amount, 0)) > 0.005
+    or coalesce(e.expected_loans, 0) <> coalesce(a.actual_loans, 0)

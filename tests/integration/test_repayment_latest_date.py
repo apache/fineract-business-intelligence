@@ -34,6 +34,7 @@ def repayment_connection():
             "INSERT INTO latest_repayment_fixture VALUES "
             "('bank-a', '2026-12-07', 1, 3, 2, 0), "
             "('bank-a', '2026-12-11', 1, 0, 0, 7600), "
+            "('bank-a', '2999-12-31', 1, 1, 1, 0), "
             "('bank-b', '2026-12-08', 1, 0, 1, 0), "
             "('bank-c', '2026-12-09', 1, 1, 0, 500), "
             "('bank-c', '2026-12-09', 2, 0, 0, 200)"
