@@ -33,6 +33,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Timestamp;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -211,6 +212,35 @@ public class SinkKafkaPostgresTest {
                 + TABLE + "'");
     }
 
+    private Timestamp lastAppliedAt(String writer) throws SQLException {
+        try (Connection c = postgres.createConnection(""); PreparedStatement ps = c.prepareStatement(
+                "SELECT last_applied_at FROM meta.ingestion_progress WHERE source_id = ? AND table_name = ? "
+                        + "AND target = 'prod' AND writer_id = ?")) {
+            ps.setString(1, SOURCE);
+            ps.setString(2, TABLE);
+            ps.setString(3, writer);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+                return rs.getTimestamp(1);
+            }
+        }
+    }
+
+    private long appliedRows(String writer) throws SQLException {
+        try (Connection c = postgres.createConnection(""); PreparedStatement ps = c.prepareStatement(
+                "SELECT rows_applied FROM meta.ingestion_progress WHERE source_id = ? AND table_name = ? "
+                        + "AND target = 'prod' AND writer_id = ?")) {
+            ps.setString(1, SOURCE);
+            ps.setString(2, TABLE);
+            ps.setString(3, writer);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : 0;
+            }
+        }
+    }
+
     private void produce(int count) throws Exception {
         for (int i = 0; i < count; i++) {
             long id = nextId++;
@@ -334,9 +364,23 @@ public class SinkKafkaPostgresTest {
             await("200 rows", () -> rows() == 200);
             await("offsets stored", () -> storedOffsets("g-basic") == 200);
         }
+        Timestamp appliedAt = lastAppliedAt("w1");
+        assertThat(appliedRows("w1")).isEqualTo(200);
+        long duplicateId = 1;
+        String duplicate = event(duplicateId);
+        int duplicatePartition = (int) (duplicateId % PARTITIONS);
+        try (Running sink = new Running("g-basic", "w1", true)) {
+            produceRaw(duplicatePartition, duplicate);
+            await("duplicate offset stored", () -> storedOffsets("g-basic") == 201);
+            produceRaw(duplicatePartition,
+                    duplicate.replace("\"lsn\":" + (1000 + duplicateId), "\"lsn\":1"));
+            await("stale offset stored", () -> storedOffsets("g-basic") == 202);
+        }
         assertThat(rows()).isEqualTo(200);
-        assertThat(storedOffsets("g-basic")).isEqualTo(200);
-        assertThat(eventsConsumed()).as("no event was consumed twice").isEqualTo(200);
+        assertThat(storedOffsets("g-basic")).isEqualTo(202);
+        assertThat(eventsConsumed()).as("all events were accounted for").isEqualTo(202);
+        assertThat(appliedRows("w1")).isEqualTo(200);
+        assertThat(lastAppliedAt("w1")).isEqualTo(appliedAt);
     }
 
     @Test(dependsOnMethods = "everyEventIsAppliedOnceAndTheOffsetsLiveInTheWarehouse")
@@ -344,9 +388,9 @@ public class SinkKafkaPostgresTest {
         produce(100);
         try (Running sink = new Running("g-basic", "w1", true)) {
             await("300 rows", () -> rows() == 300);
-            await("offsets stored", () -> storedOffsets("g-basic") == 300);
+            await("offsets stored", () -> storedOffsets("g-basic") == 302);
         }
-        assertThat(eventsConsumed()).as("the restarted sink read only the new events").isEqualTo(300);
+        assertThat(eventsConsumed()).as("the restarted sink read only the new events").isEqualTo(302);
     }
 
     @Test(dependsOnMethods = "aRestartedSinkResumesFromTheWarehouseOffsetsWithoutReplaying")
@@ -357,13 +401,13 @@ public class SinkKafkaPostgresTest {
             try (Running second = new Running("g-rebalance", "w-b", true)) {
                 produce(300);
                 await("700 rows", () -> rows() == 700);
-                await("offsets stored", () -> storedOffsets("g-rebalance") == 700);
+                await("offsets stored", () -> storedOffsets("g-rebalance") == 702);
             }
             produce(100);
             await("800 rows", () -> rows() == 800);
         }
         assertThat(rows()).isEqualTo(800);
-        assertThat(storedOffsets("g-rebalance")).isEqualTo(800);
+        assertThat(storedOffsets("g-rebalance")).isEqualTo(802);
     }
 
     @Test(dependsOnMethods = "aSecondSinkJoiningTheGroupRebalancesWithoutLossOrDuplicates")
