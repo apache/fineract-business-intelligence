@@ -88,7 +88,7 @@ connectors need MySQL Connector/J (GPL with the FOSS exception), also for MariaD
 - **The same Fineract release** as the source, to create the PostgreSQL schema with Fineract's own Liquibase
   (the `liquibase-only` Spring profile). For a build of Fineract's develop branch, that means the same build:
   develop's schema changes from one build to the next. The scripts stop if the two sides differ
-  (`scripts/same_release.py`, which compares the latest changelog Liquibase ran in each changelog folder), and the
+  (`scripts/same_release.py`, which compares the latest changelog in each folder, excluding the PostgreSQL-only 0301 trigram indexes), and the
   reconciliation report records it.
 - **Accounts**:
   - on the source, an account that can read every Fineract database (`SELECT`); for CDC it also creates a
@@ -507,14 +507,24 @@ git clone --branch 1.16.1 --depth 1 https://github.com/apache/fineract.git && cd
 Then stop `fineract-mariadb` and follow steps 2 to 5. `scripts/traffic.sh` keeps Fineract on the source busy during a
 CDC sync (inserts, updates and deletes through the API).
 
-The [offline migration workflow](../../.github/workflows/migration.yml) runs on changes to this directory or
-the workflow itself. Each job starts a fresh Compose stack for 1.16.1 or develop, creates a client and a savings
+The [migration workflow](../../.github/workflows/migration.yml) runs on changes to this directory or
+the workflow itself with MariaDB as source. On Mondays at 02:23 UTC it runs against Fineract develop with
+MySQL 8.4 for offline copy and MariaDB for CDC. Each develop job resolves the image once and pins both Fineract services to that digest.
+The job summary and artifact include the image reference even if the copy fails. Successful runs also record it
+in each reconciliation report.
+
+The scheduled MariaDB job deposits funds through the API while SeaTunnel runs, kills the engine,
+deposits again during the outage and resumes from a checkpoint. It checks the replicated balance
+after recovery and another deposit, stops Fineract and reconciles the cutover. It then rolls PostgreSQL
+back into a fresh MariaDB database and compares it with the PostgreSQL snapshot.
+
+Each offline job starts a fresh Compose stack for 1.16.1 or develop, creates a client and a savings
 account through the API, checks a deposit, stops Fineract and clones the source into a second tenant with a
 different product name. It runs `scripts/copy_all_tenants.sh` and uploads the three reconciliation reports.
 The JDBC drivers are downloaded for the job only. CI caches the SeaTunnel and Fineract 1.16.1 archives and
 verifies their Apache signatures and SeaTunnel’s SHA-512 on every use.
 
-After the clean copy, `scripts/ci_negative.py` adds small test tables to the disposable default tenant on both
+On MariaDB, after the clean copy, `scripts/ci_negative.py` adds small test tables to the disposable default tenant on both
 servers. It checks a matching baseline, then changes one thing at a time on PostgreSQL. Reconciliation must
 flag both the decimal totals and the account balance when the seeded savings balance changes from 123.45 to
 123.46, then pass again after restoration. Other cases cover swapped foreign keys, a shifted date, SQL NULL

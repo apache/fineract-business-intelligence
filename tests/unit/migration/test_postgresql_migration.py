@@ -345,6 +345,14 @@ class FakeChangelogDb:
         return [[f] for f in self.files]
 
 
+def test_release_skips_only_the_postgresql_trigram_changelog():
+    db = FakeChangelogDb(["db/changelog/tenant/parts/0300_shared.xml",
+                          "classpath:/db/changelog/tenant/parts/0301_add_client_text_search_trigram_indexes.xml"])
+    assert same_release.schema_version(db) == [["tenant/parts", "0300_shared.xml"]]
+    db.files.append("db/changelog/tenant/parts/0301_a_different_change.xml")
+    assert same_release.schema_version(db) == [["tenant/parts", "0301_a_different_change.xml"]]
+
+
 def test_release_is_the_latest_changelog_per_folder():
     db = FakeChangelogDb(["db/changelog/tenant/parts/0042_a.xml", "classpath:/db/changelog/tenant/parts/0269_b.xml",
                           "db/changelog/tenant/module/loan/parts/1035_c.xml",

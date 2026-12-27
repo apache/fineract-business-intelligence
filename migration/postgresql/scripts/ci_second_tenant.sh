@@ -29,7 +29,9 @@ INSERT INTO tenants (identifier, name, timezone_id, oltp_id, report_id)
 VALUES ('second', 'Second tenant', 'UTC', LAST_INSERT_ID(), LAST_INSERT_ID());
 SQL
 
-MYSQL_PWD="$SOURCE_PASSWORD" docker exec -e MYSQL_PWD pgmig-mariadb mariadb-dump -uroot fineract_default |
+dump=mariadb-dump
+if [[ "$SOURCE_ENGINE" == mysql ]]; then dump=mysqldump; fi
+MYSQL_PWD="$SOURCE_PASSWORD" docker exec -e MYSQL_PWD "pgmig-$SOURCE_ENGINE" "$dump" -uroot fineract_default |
   src fineract_second
 changed=$(src fineract_second -e "UPDATE m_savings_product SET name = 'Second tenant savings' WHERE short_name = 'MIGS'; SELECT ROW_COUNT();")
 if [[ $changed != 1 ]]; then

@@ -33,6 +33,10 @@ x-develop-mariadb: &develop-mariadb
     - ./downloads/mariadb-java-client-${MARIADB_DRIVER_VERSION}.jar:/app/plugins/mariadb-java-client.jar:ro
 
 services:
+  fineract-mysql:
+    <<: *develop
+    volumes: !override
+      - ./downloads/mysql-connector-j-${MYSQL_DRIVER_VERSION:-9.7.0}.jar:/app/plugins/mysql-connector-j.jar:ro
   fineract-mariadb: *develop-mariadb
   fineract-mariadb-schema: *develop-mariadb
   fineract-postgres-schema: *develop

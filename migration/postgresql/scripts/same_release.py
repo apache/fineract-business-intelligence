@@ -21,8 +21,7 @@ The copy needs the target schema, and the stock install that save_report_sql.sh 
 from, to come from the release that wrote the source. Fineract's own record of what it built is Liquibase's
 history (databasechangelog): its changelog files are numbered in each folder, and a newer release or develop
 build adds files with higher numbers. So the release is taken as the latest changelog file Liquibase ran in each
-folder (tenant/parts, tenant/module/loan/parts, ...). A few files exist for one database engine only; that
-never changes the latest file of a folder in the releases tested here (1.16.1 and develop, December 2026).
+folder (tenant/parts, tenant/module/loan/parts, ...). Engine-specific indexes cannot identify a shared release.
 
   same_release.py --database fineract_default                   (the source and the target database of that name)
   same_release.py --source-database fineract_default --target-database fineract_default_rollback --target-server source
@@ -55,6 +54,9 @@ def schema_version(db: dbconn.Db) -> list[list[str]]:
     for (filename,) in db.rows(f"SELECT DISTINCT filename FROM {db.quote(names[0][0])};"):
         # classpath:/db/changelog/tenant/parts/0042_x.xml and db/changelog/tenant/parts/0042_x.xml are the same file
         path = filename.split("db/changelog/", 1)[-1]
+        # All changes in this file require the PostgreSQL context, even on the same develop build.
+        if db.engine == "postgres" and path == "tenant/parts/0301_add_client_text_search_trigram_indexes.xml":
+            continue
         folder, _, name = path.rpartition("/")
         if name > latest.get(folder, ""):
             latest[folder] = name

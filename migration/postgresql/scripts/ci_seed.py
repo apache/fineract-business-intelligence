@@ -18,6 +18,7 @@
 """Exercise the source API on a fresh migration stack."""
 
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -26,7 +27,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from write_test import FMT, Api  # noqa: E402
 
-api = Api("https://localhost:8443", "default")
+port = 8447 if os.getenv("SOURCE_ENGINE") == "mysql" else 8443
+api = Api(f"https://localhost:{port}", "default")
 
 
 def post(path, **fields):
@@ -70,7 +72,12 @@ def main():
     status, result = api.call("GET", path)
     if status != 200 or result["summary"]["accountBalance"] != 123.45:
         sys.exit("Unexpected seeded savings balance")
+    print(account)
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--deposit":
+        post(f"savingsaccounts/{int(sys.argv[2])}/transactions?command=deposit",
+             transactionDate="15 January 2024", transactionAmount=1, paymentTypeId=1)
+    else:
+        main()
