@@ -654,7 +654,7 @@ The **control plane** is the part that decides and manages. It does not move dat
 | `fbi_freshness_monitor` | every 5 min | Evaluates alert conditions, dispatches opt-in webhooks, then fails if an owned source has not updated within `FBI_FRESHNESS_SLO_SECONDS` |
 | `fbi_ingestion_feature_flag` | manual | The engine-switch workflow |
 | `fbi_source_onboarding` | manual | Register, validate and activate a new source |
-| `fbi_source_reconciliation` | daily | Checksum sources against the warehouse |
+| `fbi_source_reconciliation` | daily | Checksum sources against the warehouse. A source that cannot be checked is reported at the end and does not stop the others |
 | `fbi_python_delete_reconcile`, `fbi_maintenance`, `fbi_dbt_full_refresh_presentations` | daily / weekly | Detect deletes, purge old bookkeeping and alert history, refresh marts |
 
 **Start it** (about 1.5 GB of RAM; these settings keep it small and point its tools at the demo database):
