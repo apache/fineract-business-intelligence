@@ -59,3 +59,40 @@ unit_tests:
         - {loan_id: 3, snapshot_date: 2025-03-01}
         - {loan_id: 3, snapshot_date: 2025-03-02}
         - {loan_id: 3, snapshot_date: 2025-03-03}
+
+  - name: loan_is_overdue_from_the_day_after_an_unpaid_due_date
+    description: >
+      A loan is Watch-list from the day after an unpaid due date until the
+      installment is paid, without waiting for the next due or payment date.
+    model: int_loan_delinquency_status
+    given:
+      - input: ref('int_snapshot_scope')
+        rows:
+          - {source_id: s1, tenant_id: t1, loan_id: 1, from_date: 2024-01-01}
+      - input: ref('stg_m_loan')
+        rows:
+          - {source_id: s1, tenant_id: t1, loan_id: 1, client_id: 1, loan_status_id: 600, disbursedon_date: 2024-01-01, maturedon_date: 2024-01-10}
+      - input: ref('stg_m_client')
+        rows:
+          - {source_id: s1, tenant_id: t1, client_id: 1}
+      - input: ref('stg_m_loan_transaction')
+        rows: []
+      - input: ref('stg_m_delinquency')
+        rows: []
+      - input: ref('stg_m_loan_repayment_schedule')
+        rows:
+          - {source_id: s1, tenant_id: t1, loan_id: 1, duedate: 2024-01-02, obligations_met_on_date: 2024-01-02}
+          - {source_id: s1, tenant_id: t1, loan_id: 1, duedate: 2024-01-03, obligations_met_on_date: 2024-01-06}
+          - {source_id: s1, tenant_id: t1, loan_id: 1, duedate: 2024-01-08, obligations_met_on_date: null}
+    expect:
+      rows:
+        - {snapshot_date: 2024-01-01, standard_par_band: Performing}
+        - {snapshot_date: 2024-01-02, standard_par_band: Performing}
+        - {snapshot_date: 2024-01-03, standard_par_band: Performing}
+        - {snapshot_date: 2024-01-04, standard_par_band: Watch-list}
+        - {snapshot_date: 2024-01-05, standard_par_band: Watch-list}
+        - {snapshot_date: 2024-01-06, standard_par_band: Performing}
+        - {snapshot_date: 2024-01-07, standard_par_band: Performing}
+        - {snapshot_date: 2024-01-08, standard_par_band: Performing}
+        - {snapshot_date: 2024-01-09, standard_par_band: Watch-list}
+        - {snapshot_date: 2024-01-10, standard_par_band: Watch-list}

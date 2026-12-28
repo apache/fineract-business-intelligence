@@ -148,7 +148,7 @@ installment_events as (
         source_id,
         tenant_id,
         loan_id,
-        duedate as event_date
+        duedate + 1 as event_date
     from installment_status
     union
     select
