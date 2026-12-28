@@ -819,6 +819,10 @@ docker compose --profile cdc exec sink bash -c "exec 3<>/dev/tcp/127.0.0.1/9404;
 - Sink counters: `fenced_retries_total` rises briefly during a switch (normal). `db_errors_total` rising means the warehouse is unreachable.
 - The checksum comparison (section 6.5) is the strongest proof.
 
+Progress and audit counters are collected in memory and periodically saved to PostgreSQL. Workers can continue recording updates during a database write. If a flush fails before the commit is confirmed, its counters are restored for a later retry. SQL and runtime failures are handled so that scheduled flushes can continue. During shutdown, the final flush waits for any active flush before saving the remaining counters.
+
+If the commit succeeds and closing the connection fails, the saved counters are not restored. A forced termination such as `kill -9` can lose counters still held in memory. If PostgreSQL commits but the client loses the commit confirmation, retrying the batch can count it twice. Resolving that ambiguity would require persistent batch IDs.
+
 The sink serves `/metrics` (plain text) and `/health` on port 9404 inside its container. When `FBI_ALERT_WEBHOOK_URL` is configured, alert evaluation and webhook delivery run every 5 minutes in `fbi_freshness_monitor` before the freshness failure check, backed by `controlplane/alerts.py`, `meta.alert_state`, and `meta.alert_outbox` (using the `FBI_ALERT_*` variables forwarded to Airflow in `compose.yaml`). When `FBI_ALERT_WEBHOOK_URL` is empty, scheduled alert evaluation and delivery are skipped while the freshness check continues to run. Daily alert history cleanup (`meta.purge_alert_history()`) runs in `fbi_maintenance`, respecting `FBI_ALERT_RETENTION_DAYS`. Health can also be inspected directly with the commands above and the SQL views.
 
 **Daily checklist:** containers healthy, connector tasks `RUNNING`, slots active, lag near 0, seconds-since-last-write small for active sources, dead letters 0, last `dbt build` ended with `ERROR=0`, daily `reconcile-source` passed.
