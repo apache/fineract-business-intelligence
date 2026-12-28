@@ -80,3 +80,27 @@ See `plan.md` §17. Summary: exact correctness in every stage; 8k events/s susta
 p99 1.5 s; 10k/s burst without backlog; 210k/s Kafka ingest and ≥33k/s sink drain; exact recovery
 from `kill -9` and a 30 s warehouse outage; real Debezium from three databases matched the
 sources row-for-row.
+
+## Per-key verification
+
+The producer writes a gzip CSV beside the ground-truth JSON. The JSON records its
+relative filename and expected key count. Keep both files together when copying
+results between a host and a container. Generate new truth files for this verifier;
+older aggregate-only files cannot establish per-key correctness.
+
+The CSV stores each table, source, primary key, winning LSN and deleted state, plus
+the run's `base_lsn`. Tenant IDs are read from `meta.source_registry` during
+verification. The verifier first waits for aggregate totals to match, then streams
+the CSV and warehouse rows in key order. This avoids retaining millions of keys in
+memory. Warehouse reads use a fetch size with auto-commit disabled and retain the
+`_source_lsn > base_lsn` filter to exclude earlier runs.
+
+Each row must match its source, tenant, key, LSN and deleted state. Monetary fields
+are compared with the deterministic synthetic payload only for live rows. Deleted
+rows retain earlier amounts, so their amounts are excluded from comparison.
+
+Per-key mismatches are retried at most three times within the verification timeout.
+The convergence timestamp is captured before each attempt so that the final scan
+is excluded from throughput measurements. Missing, malformed, stale or incomplete
+key files fail verification. Reports include `mismatched_rows`, and the log includes
+sample missing or differing keys.

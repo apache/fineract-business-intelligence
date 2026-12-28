@@ -18,10 +18,16 @@
  */
 package org.apache.fineract.bi.ingestion.loadgen;
 
+import java.io.BufferedWriter;
+import java.io.OutputStreamWriter;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.BitSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.zip.GZIPOutputStream;
 
 public final class GroundTruth {
 
@@ -88,6 +94,31 @@ public final class GroundTruth {
             }
         }
         return new Expected(live, dead, lsnSum, cents);
+    }
+
+    public long writeKeys(Path path, String prefix) throws Exception {
+        List<Integer> sourceOrder = java.util.stream.IntStream.range(0, sources).boxed()
+                .sorted(java.util.Comparator.comparing(source -> String.format("%s-%05d", prefix, source))).toList();
+        long count = 0;
+        try (BufferedWriter out = new BufferedWriter(new OutputStreamWriter(
+                new GZIPOutputStream(Files.newOutputStream(path)), StandardCharsets.UTF_8))) {
+            out.write("base_lsn," + baseLsn + "\n");
+            out.write("table,source_id,key,lsn,deleted\n");
+            for (int t = 0; t < tables.size(); t++) {
+                for (int source : sourceOrder) {
+                    int slot = slot(source, t);
+                    String sourceId = String.format("%s-%05d", prefix, source);
+                    for (int key = 0; key < keys; key++) {
+                        if (maxLsn[slot][key] > 0) {
+                            out.write(tables.get(t) + "," + sourceId + "," + (key + 1) + ","
+                                    + maxLsn[slot][key] + "," + deleted[slot].get(key) + "\n");
+                            count++;
+                        }
+                    }
+                }
+            }
+        }
+        return count;
     }
 
     public Map<String, Map<Integer, Expected>> summary() {

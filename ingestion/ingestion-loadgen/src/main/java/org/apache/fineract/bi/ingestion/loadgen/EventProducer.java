@@ -191,6 +191,10 @@ public final class EventProducer {
                 n.put("amount_cents_sum", se.getValue().amountCentsSum());
             }
         }
+        java.nio.file.Path truthPath = java.nio.file.Path.of(out).toAbsolutePath();
+        java.nio.file.Path keysPath = truthPath.resolveSibling(truthPath.getFileName() + ".keys.csv.gz");
+        root.put("keys_file", keysPath.getFileName().toString());
+        root.put("key_count", truth.writeKeys(keysPath, prefix));
         mapper.writerWithDefaultPrettyPrinter().writeValue(new File(out), root);
         LOG.info("Produced {} events ({} records incl. {} duplicates, {} reordered, {} deletes) in {}s = {} eps; "
                 + "ground truth -> {}", total, sent, duplicates, reordered, deletes,

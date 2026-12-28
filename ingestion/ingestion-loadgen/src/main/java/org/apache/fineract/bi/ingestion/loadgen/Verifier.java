@@ -55,6 +55,9 @@ public final class Verifier {
         long deadline = System.currentTimeMillis() + timeoutSec * 1000;
         int mismatches = Integer.MAX_VALUE;
         String lastDiff = "";
+        long convergedAt = 0;
+        long rowMismatches = -1;
+        int keyAttempts = 0;
         try (Connection c = DriverManager.getConnection(url, user, password)) {
             while (System.currentTimeMillis() < deadline) {
                 StringBuilder diff = new StringBuilder();
@@ -83,7 +86,19 @@ public final class Verifier {
                     }
                 }
                 if (mismatches == 0) {
-                    break;
+                    convergedAt = System.currentTimeMillis();
+                    c.setAutoCommit(false);
+                    try {
+                        rowMismatches = KeyVerifier.check(c, contract, truth,
+                                java.nio.file.Path.of(args.get("ground-truth", "ground-truth.json")));
+                    } finally {
+                        c.rollback();
+                        c.setAutoCommit(true);
+                    }
+                    if (rowMismatches == 0 || ++keyAttempts >= 3) {
+                        break;
+                    }
+                    LOG.warn("Per-key verification found {} mismatched rows", rowMismatches);
                 }
                 if (!diff.toString().equals(lastDiff)) {
                     LOG.info("{} (source, table) pairs not yet converged: {}", mismatches, diff);
@@ -91,9 +106,13 @@ public final class Verifier {
                 }
                 Thread.sleep(pollMs);
             }
-            long convergedAt = System.currentTimeMillis();
+            if (convergedAt == 0) {
+                convergedAt = System.currentTimeMillis();
+            }
             ObjectNode report = mapper.createObjectNode();
-            report.put("passed", mismatches == 0);
+            boolean passed = mismatches == 0 && rowMismatches == 0;
+            report.put("passed", passed);
+            report.put("mismatched_rows", rowMismatches);
             report.put("mismatched_pairs", mismatches == Integer.MAX_VALUE ? -1 : mismatches);
             report.put("generated_events", truth.path("generated_events").asLong());
             report.put("sent_records", truth.path("sent_records").asLong());
@@ -104,8 +123,8 @@ public final class Verifier {
             latency(c, contract, truth, prefix, base, report);
             String out = args.get("report", "verify-report.json");
             mapper.writerWithDefaultPrettyPrinter().writeValue(new File(out), report);
-            LOG.info("Verification {}: {}", mismatches == 0 ? "PASSED" : "FAILED", report);
-            return mismatches == 0 ? 0 : 1;
+            LOG.info("Verification {}: {}", passed ? "PASSED" : "FAILED", report);
+            return passed ? 0 : 1;
         }
     }
 
