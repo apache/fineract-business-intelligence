@@ -32,8 +32,8 @@ from asset_specs import (  # noqa: E402
     PORTFOLIO_COLUMNS,
     REPAYMENT_COLUMNS,
     adhoc_metric,
-    portfolio_amount_metric,
-    portfolio_currency_filter,
+    currency_amount_metric,
+    dashboard_currency_filter,
     sql_filter,
 )
 
@@ -60,9 +60,14 @@ def test_sql_filter_uses_where_clause():
     assert result["sqlExpression"] == "bucket_key = -1"
 
 
-def test_portfolio_currency_filter_requires_one_value_for_all_charts():
-    result = portfolio_currency_filter(12, [23, 24])
+@pytest.mark.parametrize("slug, name", [("portfolio-health", "Portfolio Health"), ("delinquency-par", "Delinquency")])
+def test_dashboard_currency_filter_requires_one_value_for_all_charts(slug, name):
+    result = dashboard_currency_filter(
+        12, [23, 24], dashboard_slug=slug, dashboard_name=name,
+    )
 
+    assert result["id"] == f"NATIVE_FILTER-{slug}-currency"
+    assert name in result["description"]
     assert result["filterType"] == "filter_select"
     assert result["targets"] == [{"datasetId": 12, "column": {"name": "currency_code"}}]
     assert result["requiredFirst"] is True
@@ -74,8 +79,8 @@ def test_portfolio_currency_filter_requires_one_value_for_all_charts():
     assert result["chartsInScope"] == [23, 24]
 
 
-def test_portfolio_amount_uses_common_precision_or_the_unrounded_value():
-    result = portfolio_amount_metric("Principal", "SUM(gross_loan_portfolio)")
+def test_currency_amount_uses_common_precision_or_the_unrounded_value():
+    result = currency_amount_metric("Principal", "SUM(gross_loan_portfolio)")
 
     assert result["sqlExpression"] == (
         "COALESCE(ROUND((SUM(gross_loan_portfolio))::numeric, CASE WHEN "

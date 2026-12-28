@@ -367,6 +367,14 @@ Navigate to `http://localhost:8088` and log in:
 
 Go to **Dashboards** and open one of the three pre-built dashboards: **Portfolio Health**, **Delinquency & PAR**, or **Repayment Behavior**.
 
+Portfolio Health and Delinquency & PAR require one **Currency** selection for all
+charts, including trends. The first visible currency is selected on initial load
+and after clearing filters; use **Apply filters** when switching currencies.
+Amounts have no fixed dollar symbol. Precision comes from the source tenant’s
+currency metadata, falling back to the loan product. Aggregates are rounded only
+when all contributing rows have the same known precision; otherwise the unrounded
+amount is retained. Repayment Behavior currency protection remains follow-up work.
+
 ---
 
 ## Keeping the Pipeline Current
