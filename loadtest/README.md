@@ -26,7 +26,7 @@ warehouse against **ground truth**, not just message counts.
 | Tool | What it tests |
 |---|---|
 | `loadgen produce` | Kafka → sink → warehouse at a controlled rate, with injected duplicates, out-of-order versions of the same key, deletes and payload padding. Writes the expected final state. |
-| `loadgen verify` | Waits until, for every source and table, live rows, tombstones, the sum of winning positions and the sum of transaction amounts equal the ground truth; reports end-to-end latency percentiles. |
+| `loadgen verify` | Waits for aggregate totals to match, then compares each row with the saved key, registry tenant, winning LSN and deleted state. Checks monetary fields on live rows and reports end-to-end latency percentiles. |
 | `loadgen source-workload` | Real transactions on Fineract-shaped PostgreSQL databases (repayments, loan updates, new loans with schedules, reversals, deletes) — exercises WAL → Debezium as well. |
 | `controlplane.cli reconcile-source` | Bucketed full-row checksum of a source database vs the warehouse. |
 | `verify_incremental_equivalence.sh` | Proves the incremental dbt build equals a full rebuild after backdated changes, and that a partial build advances only the marts it built. |
