@@ -16,9 +16,10 @@
 with latest_snapshot as (
     select
         source_id,
+        tenant_id,
         max(snapshot_date) as snapshot_date
     from {{ ref('fact_loan_snapshot') }}
-    group by source_id
+    group by source_id, tenant_id
 )
 
 select distinct
@@ -30,6 +31,7 @@ from {{ ref('fact_loan_snapshot') }} f
 inner join latest_snapshot ls
     on
         f.source_id = ls.source_id
+        and f.tenant_id = ls.tenant_id
         and f.snapshot_date = ls.snapshot_date
 inner join {{ source('raw', 'raw_m_loan_repayment_schedule') }} r
     on
