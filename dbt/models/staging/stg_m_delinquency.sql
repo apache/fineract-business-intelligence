@@ -23,8 +23,13 @@ ranges as (
     where not _is_deleted
 ),
 
-mappings as (
-    select * from {{ source('raw', 'raw_m_delinquency_bucket_mappings') }}
+loans as (
+    select * from {{ source('raw', 'raw_m_loan') }}
+    where not _is_deleted
+),
+
+products as (
+    select * from {{ source('raw', 'raw_m_product_loan') }}
     where not _is_deleted
 ),
 
@@ -43,7 +48,7 @@ delinquency_events as (
         r.classification as delinquency_range_classification,
         r.min_age_days,
         r.max_age_days,
-        m.delinquency_bucket_id as bucket_id,
+        p.delinquency_bucket_id as bucket_id,
         b.name as bucket_name,
         d.addedon_date,
         d.liftedon_date,
@@ -55,16 +60,21 @@ delinquency_events as (
             d.source_id = r.source_id
             and d.tenant_id = r.tenant_id
             and d.delinquency_range_id = r.id
-    left join mappings m
+    left join loans l
         on
-            r.source_id = m.source_id
-            and r.tenant_id = m.tenant_id
-            and r.id = m.delinquency_range_id
+            d.source_id = l.source_id
+            and d.tenant_id = l.tenant_id
+            and d.loan_id = l.id
+    left join products p
+        on
+            l.source_id = p.source_id
+            and l.tenant_id = p.tenant_id
+            and l.product_id = p.id
     left join buckets b
         on
-            m.source_id = b.source_id
-            and m.tenant_id = b.tenant_id
-            and m.delinquency_bucket_id = b.id
+            p.source_id = b.source_id
+            and p.tenant_id = b.tenant_id
+            and p.delinquency_bucket_id = b.id
 )
 
 select * from delinquency_events
