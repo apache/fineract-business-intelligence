@@ -339,3 +339,11 @@ docker compose --profile airflow run --rm --no-deps --entrypoint "" -v "$PWD:/re
 ```
 
 The load generator checks that the warehouse ends up **exactly** equal to a ground-truth file, with duplicates, out-of-order versions and deletes injected on purpose. See `loadtest/README.md` for the stages.
+
+## Optional source-to-report verification
+
+See [the loan-history verifier](../loadtest/verification/README.md) for a fixture-defined
+REST replay and deployment-independent PostgreSQL checkpoints. Run its unit tests
+with `pytest tests/unit/verification`; its isolated database integration tests use
+explicit `BI_VERIFY_TEST_DB_*` configuration. These checks are optional and do not
+replace the stack’s existing dbt or ingestion tests.
