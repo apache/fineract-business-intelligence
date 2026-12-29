@@ -84,7 +84,8 @@ sources row-for-row.
 ## Per-key verification
 
 The producer writes a gzip CSV beside the ground-truth JSON. The JSON records its
-relative filename and expected key count. Keep both files together when copying
+relative filename and expected key count. The filename must identify a file beside
+the JSON; directory components are rejected. Keep both files together when copying
 results between a host and a container. Generate new truth files for this verifier;
 older aggregate-only files cannot establish per-key correctness.
 
@@ -97,9 +98,15 @@ memory. Warehouse reads use a fetch size with auto-commit disabled and retain th
 
 Each row must match its source, tenant, key, LSN and deleted state. Monetary fields
 are compared with the deterministic synthetic payload only for live rows. Deleted
-rows retain earlier amounts, so their amounts are excluded from comparison.
+rows retain earlier amounts, so their amounts are excluded from comparison. Other
+payload fields, including `office_id`, are outside these comparisons.
 
-Per-key mismatches are retried at most three times within the verification timeout.
+Per-key verification performs at most three scans in total: the initial scan and
+up to two retries. The additional scans allow another observation if the sink is
+still processing when aggregate totals first match. Each scan has a cost
+proportional to the rows read, so persistent mismatches fail after the third scan.
+The timeout is checked between polling iterations; it does not interrupt a scan
+already in progress.
 The convergence timestamp is captured before each attempt so that the final scan
 is excluded from throughput measurements. Missing, malformed, stale or incomplete
 key files fail verification. Reports include `mismatched_rows`, and the log includes

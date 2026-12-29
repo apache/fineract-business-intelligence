@@ -204,6 +204,20 @@ public class KeyVerifierTest {
         }
     }
 
+    @Test
+    public void rejectsKeyPathsOutsideTheTruthDirectory() throws Exception {
+        Path directory = Path.of("unused-truth-directory");
+        for (String filename : List.of("../keys.gz", "sub/keys.gz", "..\\keys.gz", "sub\\keys.gz",
+                "/keys.gz", "C:\\keys.gz", "C:keys.gz", ".", "..")) {
+            ObjectNode truth = MAPPER.createObjectNode();
+            truth.put("keys_file", filename);
+            truth.put("key_count", 0);
+            assertThatThrownBy(() -> check(directory, truth, List.of()))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("invalid per-key truth metadata");
+        }
+    }
+
     private long check(Path directory, ObjectNode truth, List<Object[]> rows) throws Exception {
         var contract = ContractLoader.load(Path.of("../../contracts/fineract_tables.json"));
         Connection connection = (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),

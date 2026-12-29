@@ -83,7 +83,9 @@ final class KeyVerifier {
 
     static long check(Connection connection, Contract contract, JsonNode truth, Path truthPath) throws Exception {
         String filename = truth.path("keys_file").asText();
-        if (filename.isBlank() || Path.of(filename).isAbsolute() || !truth.has("key_count")) {
+        if (filename.isBlank() || filename.equals(".") || filename.equals("..")
+                || filename.contains("/") || filename.contains("\\") || filename.contains(":")
+                || Path.of(filename).isAbsolute() || !truth.has("key_count")) {
             throw new IllegalArgumentException("Missing or invalid per-key truth metadata; regenerate ground truth");
         }
         Path keys = truthPath.toAbsolutePath().resolveSibling(filename);
