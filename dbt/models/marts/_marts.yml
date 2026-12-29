@@ -115,7 +115,9 @@ models:
   - name: fact_loan_snapshot
     description: >
       Daily grain fact table capturing each active loan's delinquency
-      status and outstanding balance per snapshot date.  Maintained
+      status and outstanding balance per snapshot date.  A loan is counted
+      from its disbursement until it is paid off or written off, also after
+      its last due date.  Maintained
       change-driven: only loans in int_snapshot_scope are recomputed, from
       their earliest affected date (backdated changes of any age).
     columns:

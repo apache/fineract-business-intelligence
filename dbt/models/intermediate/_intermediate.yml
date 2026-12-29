@@ -1,0 +1,61 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+version: 2
+
+unit_tests:
+
+  - name: closed_loans_are_counted_until_their_closing_date
+    description: >
+      Three loans that close on 2025-03-03. Loan 1 is paid off two days after
+      its planned end, loan 2 is written off two days after its planned end and
+      loan 3 is written off four weeks before its planned end.
+    model: int_loan_delinquency_status
+    given:
+      - input: ref('int_snapshot_scope')
+        rows:
+          - {source_id: s1, tenant_id: t1, loan_id: 1, from_date: 2025-03-01}
+          - {source_id: s1, tenant_id: t1, loan_id: 2, from_date: 2025-03-01}
+          - {source_id: s1, tenant_id: t1, loan_id: 3, from_date: 2025-03-01}
+      - input: ref('stg_m_loan')
+        rows:
+          - {source_id: s1, tenant_id: t1, loan_id: 1, client_id: 1, loan_status_id: 600, disbursedon_date: 2025-01-01, expected_maturedon_date: 2025-03-01, maturedon_date: 2025-03-03}
+          - {source_id: s1, tenant_id: t1, loan_id: 2, client_id: 1, loan_status_id: 601, disbursedon_date: 2025-01-01, expected_maturedon_date: 2025-03-01, maturedon_date: 2025-03-01}
+          - {source_id: s1, tenant_id: t1, loan_id: 3, client_id: 1, loan_status_id: 601, disbursedon_date: 2025-01-01, expected_maturedon_date: 2025-03-31, maturedon_date: 2025-03-31}
+      - input: ref('stg_m_client')
+        rows:
+          - {source_id: s1, tenant_id: t1, client_id: 1, office_id: 1}
+      - input: ref('stg_m_loan_transaction')
+        rows:
+          - {source_id: s1, tenant_id: t1, loan_id: 1, loan_transaction_id: 1, transaction_type_enum: 2, transaction_date: 2025-03-03, is_reversed: false}
+          - {source_id: s1, tenant_id: t1, loan_id: 2, loan_transaction_id: 2, transaction_type_enum: 6, transaction_date: 2025-03-03, is_reversed: false}
+          - {source_id: s1, tenant_id: t1, loan_id: 3, loan_transaction_id: 3, transaction_type_enum: 6, transaction_date: 2025-03-03, is_reversed: false}
+      - input: ref('stg_m_loan_repayment_schedule')
+        rows: []
+      - input: ref('stg_m_delinquency')
+        rows: []
+    expect:
+      rows:
+        - {loan_id: 1, snapshot_date: 2025-03-01}
+        - {loan_id: 1, snapshot_date: 2025-03-02}
+        - {loan_id: 1, snapshot_date: 2025-03-03}
+        - {loan_id: 2, snapshot_date: 2025-03-01}
+        - {loan_id: 2, snapshot_date: 2025-03-02}
+        - {loan_id: 2, snapshot_date: 2025-03-03}
+        - {loan_id: 3, snapshot_date: 2025-03-01}
+        - {loan_id: 3, snapshot_date: 2025-03-02}
+        - {loan_id: 3, snapshot_date: 2025-03-03}
