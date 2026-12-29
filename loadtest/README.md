@@ -26,7 +26,7 @@ warehouse against **ground truth**, not just message counts.
 | Tool | What it tests |
 |---|---|
 | `loadgen produce` | Kafka → sink → warehouse at a controlled rate, with injected duplicates, out-of-order versions of the same key, deletes and payload padding. Writes the expected final state. |
-| `loadgen verify` | Waits until, for every source and table, live rows, tombstones, the sum of winning positions and the sum of transaction amounts equal the ground truth; reports end-to-end latency percentiles. |
+| `loadgen verify` | Waits for aggregate totals to match, then compares each row with the saved key, registry tenant, winning LSN and deleted state. Checks monetary fields on live rows and reports end-to-end latency percentiles. |
 | `loadgen source-workload` | Real transactions on Fineract-shaped PostgreSQL databases (repayments, loan updates, new loans with schedules, reversals, deletes) — exercises WAL → Debezium as well. |
 | `controlplane.cli reconcile-source` | Bucketed full-row checksum of a source database vs the warehouse. |
 | `verify_incremental_equivalence.sh` | Proves the incremental dbt build equals a full rebuild after backdated changes, and that a partial build advances only the marts it built. |
@@ -80,3 +80,34 @@ See `plan.md` §17. Summary: exact correctness in every stage; 8k events/s susta
 p99 1.5 s; 10k/s burst without backlog; 210k/s Kafka ingest and ≥33k/s sink drain; exact recovery
 from `kill -9` and a 30 s warehouse outage; real Debezium from three databases matched the
 sources row-for-row.
+
+## Per-key verification
+
+The producer writes a gzip CSV beside the ground-truth JSON. The JSON records its
+relative filename and expected key count. The filename must identify a file beside
+the JSON; directory components are rejected. Keep both files together when copying
+results between a host and a container. Generate new truth files for this verifier;
+older aggregate-only files cannot establish per-key correctness.
+
+The CSV stores each table, source, primary key, winning LSN and deleted state, plus
+the run's `base_lsn`. Tenant IDs are read from `meta.source_registry` during
+verification. The verifier first waits for aggregate totals to match, then streams
+the CSV and warehouse rows in key order. This avoids retaining millions of keys in
+memory. Warehouse reads use a fetch size with auto-commit disabled and retain the
+`_source_lsn > base_lsn` filter to exclude earlier runs.
+
+Each row must match its source, tenant, key, LSN and deleted state. Monetary fields
+are compared with the deterministic synthetic payload only for live rows. Deleted
+rows retain earlier amounts, so their amounts are excluded from comparison. Other
+payload fields, including `office_id`, are outside these comparisons.
+
+Per-key verification performs at most three scans in total: the initial scan and
+up to two retries. The additional scans allow another observation if the sink is
+still processing when aggregate totals first match. Each scan has a cost
+proportional to the rows read, so persistent mismatches fail after the third scan.
+The timeout is checked between polling iterations; it does not interrupt a scan
+already in progress.
+The convergence timestamp is captured before each attempt so that the final scan
+is excluded from throughput measurements. Missing, malformed, stale or incomplete
+key files fail verification. Reports include `mismatched_rows`, and the log includes
+sample missing or differing keys.

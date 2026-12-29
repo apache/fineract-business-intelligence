@@ -992,7 +992,9 @@ GRANT UPDATE (outcome) ON meta.replay_ledger TO <warehouse_engine_user>;
 
 ## 12. Load testing
 
-A fake-event generator (`loadgen`) produces Debezium-style messages for many fake banks at a chosen rate, with duplicates, out-of-order versions and deletes on purpose, and remembers the final correct state. The verifier waits until the warehouse equals it exactly (row counts, deleted rows, a sum of log positions, a sum of amounts) and reports delay percentiles. A test passes only if no row was lost, duplicated or wrong. It needs `warehouse`, `kafka` and `sink` (not `connect`).
+The synthetic event generator (`loadgen`) produces Debezium-style messages for many sources at a chosen rate, including duplicates, out-of-order versions and deletes. It saves aggregate totals in a truth JSON file and the expected final state of each key in a gzip CSV beside it. Keep both files together when moving results between a host and a container.
+
+The verifier first waits for aggregate totals to match. It then compares each warehouse row with the expected source, primary key, winning LSN and deleted state, and checks its tenant against `meta.source_registry`. Monetary fields are checked only on live rows because deleted rows retain earlier amounts. The per-key file and warehouse rows are streamed, and rows from earlier runs are excluded using `base_lsn`. Per-key verification performs at most three scans in total: the initial scan and up to two retries before verification fails. The polling timeout does not interrupt a scan already in progress. The verifier also reports latency percentiles. See [the load-test guide](../loadtest/README.md#per-key-verification) for file validation and report details. The synthetic flow requires `warehouse`, `kafka` and `sink`.
 
 ```powershell
 $env:WAREHOUSE_DB_HOST="localhost"; $env:WAREHOUSE_DB_PORT="5434"; $env:WAREHOUSE_DB_USER="analytics_loader"; $env:WAREHOUSE_DB_PASSWORD="<dev password>"; $env:LOG_LEVEL="WARNING"
