@@ -20,6 +20,7 @@ import logging
 import math
 import os
 from collections.abc import Iterable
+from contextlib import suppress
 
 from controlplane import reconcile as data_reconcile
 from controlplane import secrets
@@ -258,7 +259,7 @@ def source_reconcile_shard(index: int, count: int, max_discrepancies: int = 0) -
     bucket = int(os.getenv("RECONCILE_BUCKET_SIZE", "100000"))
     contract = load_contract()
     conn = _wh()
-    results, failures = [], []
+    results, failures, unchecked = [], [], []
     try:
         registry = SourceRegistry(conn)
         sources = [s for s in registry.list(states=RUNNING_STATES, shard_index=index, shard_count=count)
@@ -267,8 +268,9 @@ def source_reconcile_shard(index: int, count: int, max_discrepancies: int = 0) -
                  if o.engine in (Engine.PYTHON, Engine.KAFKA)}
         conn.commit()
         for s in sources:
-            src = connect(source_pg_config(s, secrets.resolve(s.secret_ref, s.source_id), "fbi-reconcile"))
+            src = None
             try:
+                src = connect(source_pg_config(s, secrets.resolve(s.secret_ref, s.source_id), "fbi-reconcile"))
                 for t in contract.tables:
                     if (s.source_id, t.table_name) not in owned:
                         continue
@@ -280,12 +282,23 @@ def source_reconcile_shard(index: int, count: int, max_discrepancies: int = 0) -
                     results.append(entry)
                     if not passed:
                         failures.append(entry)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("source reconciliation could not check %s", s.source_id, exc_info=True)
+                unchecked.append({"source_id": s.source_id, "error": f"{type(exc).__name__}: {exc}"})
+                conn.rollback()
             finally:
-                src.close()
+                if src is not None:
+                    with suppress(Exception):
+                        src.close()
     finally:
         conn.close()
+    problems = []
     if failures:
-        raise RuntimeError(f"{len(failures)} table(s) failed source reconciliation: {failures[:10]}")
+        problems.append(f"{len(failures)} table(s) failed source reconciliation: {failures[:10]}")
+    if unchecked:
+        problems.append(f"{len(unchecked)} source(s) could not be checked: {unchecked[:10]}")
+    if problems:
+        raise RuntimeError("; ".join(problems))
     return {"checked": len(results)}
 
 
