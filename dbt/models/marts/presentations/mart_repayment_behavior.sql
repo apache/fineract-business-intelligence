@@ -186,13 +186,13 @@ due_amounts as (
 
 combined as (
     select
-        coalesce(ra.source_id, da.source_id) as source_id,
-        coalesce(ra.tenant_id, da.tenant_id) as tenant_id,
-        coalesce(ra.reporting_date, da.reporting_date) as reporting_date,
-        coalesce(ra.office_id, da.office_id) as office_id,
-        coalesce(ra.product_id, da.product_id) as product_id,
-        coalesce(ra.currency_code, da.currency_code) as currency_code,
-        coalesce(ra.client_hash, da.client_hash) as client_hash,
+        coalesce(ra.source_id, da.source_id, rec.source_id) as source_id,
+        coalesce(ra.tenant_id, da.tenant_id, rec.tenant_id) as tenant_id,
+        coalesce(ra.reporting_date, da.reporting_date, rec.reporting_date) as reporting_date,
+        coalesce(ra.office_id, da.office_id, rec.office_id) as office_id,
+        coalesce(ra.product_id, da.product_id, rec.product_id) as product_id,
+        coalesce(ra.currency_code, da.currency_code, rec.currency_code) as currency_code,
+        coalesce(ra.client_hash, da.client_hash, rec.client_hash) as client_hash,
         coalesce(ra.repayment_transaction_count, 0) as repayment_transaction_count,
         coalesce(ra.repaid_loan_count, 0) as repaid_loan_count,
         coalesce(ra.repaying_borrower_count, 0) as repaying_borrower_count,
@@ -214,7 +214,9 @@ combined as (
         coalesce(da.restructured_installment_count, 0) as restructured_installment_count,
         coalesce(da.overdue_penalty_charged, 0) as overdue_penalty_charged,
         coalesce(da.overdue_penalty_waived, 0) as overdue_penalty_waived,
-        coalesce(da.total_installments_due, 0) as total_installments_due
+        coalesce(da.total_installments_due, 0) as total_installments_due,
+        coalesce(rec.recovery_repayment_amount, 0) as recovery_repayment_amount,
+        coalesce(rec.recovery_loan_count, 0) as recovery_loan_count
     from repayment_aggregated as ra
     full outer join due_amounts as da
         on
@@ -225,6 +227,15 @@ combined as (
             and ra.product_id = da.product_id
             and ra.currency_code = da.currency_code
             and ra.client_hash = da.client_hash
+    full outer join recovery_aggregated as rec
+        on
+            coalesce(ra.source_id, da.source_id) = rec.source_id
+            and coalesce(ra.tenant_id, da.tenant_id) = rec.tenant_id
+            and coalesce(ra.reporting_date, da.reporting_date) = rec.reporting_date
+            and coalesce(ra.office_id, da.office_id) = rec.office_id
+            and coalesce(ra.product_id, da.product_id) = rec.product_id
+            and coalesce(ra.currency_code, da.currency_code) = rec.currency_code
+            and coalesce(ra.client_hash, da.client_hash) = rec.client_hash
 )
 
 select
@@ -261,8 +272,8 @@ select
     c.overdue_penalty_charged,
     c.overdue_penalty_waived,
     c.total_installments_due,
-    coalesce(rec.recovery_repayment_amount, 0) as recovery_repayment_amount,
-    coalesce(rec.recovery_loan_count, 0) as recovery_loan_count,
+    c.recovery_repayment_amount,
+    c.recovery_loan_count,
     now() as dbt_loaded_at
 from combined as c
 inner join {{ ref('dim_office') }} as o
@@ -275,12 +286,3 @@ inner join {{ ref('dim_product') }} as p
         c.source_id = p.source_id
         and c.tenant_id = p.tenant_id
         and c.product_id = p.product_id
-left join recovery_aggregated as rec
-    on
-        c.source_id = rec.source_id
-        and c.tenant_id = rec.tenant_id
-        and c.reporting_date = rec.reporting_date
-        and c.office_id = rec.office_id
-        and c.product_id = rec.product_id
-        and c.currency_code = rec.currency_code
-        and c.client_hash = rec.client_hash

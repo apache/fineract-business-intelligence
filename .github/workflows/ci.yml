@@ -472,10 +472,10 @@ jobs:
           COUNT=$(docker compose exec -T warehouse psql -U analytics_admin -d analytics -t -A -c "$SQL")
           echo "Recovery repayment raw rows: $COUNT"
           [ "$COUNT" -gt 0 ] || { echo "FAIL: no recovery repayment transactions (type=8) in raw layer"; exit 1; }
-          SQL2="SELECT SUM(recovery_repayment_amount) FROM analytics.mart_repayment_behavior"
+          SQL2="SELECT COALESCE(SUM(recovery_repayment_amount), 0)::bigint FROM analytics.mart_repayment_behavior"
           TOTAL=$(docker compose exec -T warehouse psql -U analytics_admin -d analytics -t -A -c "$SQL2")
           echo "Total recovery amount in mart: $TOTAL"
-          [ "$TOTAL" != "" ] || { echo "FAIL: recovery_repayment_amount missing from mart"; exit 1; }
+          [ "$TOTAL" -gt 0 ] || { echo "FAIL: no recovery amount in mart"; exit 1; }
 
       - name: Incremental dbt build equals a full rebuild after source changes
         run: bash loadtest/verify_incremental_equivalence.sh
