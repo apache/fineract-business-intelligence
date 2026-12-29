@@ -308,7 +308,10 @@ select
     dm.principal_disbursed_derived,
     coalesce(a.balance_as_of, dm.principal_disbursed_derived) as principal_outstanding,
     greatest(dm.total_expected_repayment_derived - a.obligation_satisfied_to_date, 0) as total_outstanding,
-    dm.is_npa,
+    case
+        when dm.snapshot_date = current_date then dm.is_npa
+        else coalesce(a.days_past_due > p.overdue_days_for_npa, false)
+    end as is_npa,
     case
         when a.days_past_due = 0 then 'Performing'
         when a.days_past_due < 30 then 'Watch-list'
@@ -323,4 +326,9 @@ select
 from delinquency_matches dm
 inner join as_of a
     on dm.snap_id = a.snap_id
+left join {{ ref('stg_m_product_loan') }} p
+    on
+        dm.source_id = p.source_id
+        and dm.tenant_id = p.tenant_id
+        and dm.product_id = p.product_id
 where dm.rn = 1

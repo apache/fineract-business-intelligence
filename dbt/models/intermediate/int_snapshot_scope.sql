@@ -134,6 +134,26 @@ scope_rows as (
             fm.max_date is null
             or (l.last_open_date > fm.max_date and fm.max_date < current_date)
         )
+    {% if fact is not none %}
+
+        union all
+
+        select
+            f.source_id,
+            f.tenant_id,
+            f.loan_id,
+            f.snapshot_date as from_date,
+            true as is_roll_forward
+        from {{ fact }} f
+        cross join change_window w
+        inner join fact_max fm
+            on
+                f.source_id = fm.source_id
+                and f.snapshot_date = fm.max_date
+        where
+            not w.full_rebuild
+            and fm.max_date < current_date
+    {% endif %}
 )
 
 select

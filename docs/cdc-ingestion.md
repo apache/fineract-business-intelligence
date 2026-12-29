@@ -269,6 +269,12 @@ Copy `.env.example` to `.env`. Besides the database passwords it now needs `AIRF
    ```
 6. Verify that `WAREHOUSE_MONITOR_USER` can execute all four `meta.pipeline_*()` functions, receives `permission denied` on direct `SELECT` against `meta` and `analytics` objects, and that a Superset admin can open `/superset/dashboard/pipeline-health-dashboard/`.
 
+**Upgrading for the NPA history.** Past days no longer take `is_npa` from Fineract's current flag. A past day is NPA when the loan was more days late than `overdue_days_for_npa` of its product. On an existing warehouse, follow the steps for the delinquency bucket above first, then run one full refresh:
+
+```powershell
+docker compose exec -T dbt dbt build --full-refresh
+```
+
 **Add the CDC stack**
 
 ```powershell
@@ -697,7 +703,7 @@ Run the last line a few times: `queued`, `running`, `success`. When `fbi_python_
 
 **dbt** turns the raw tables into dashboard-ready ones: `staging` (clean names, soft-deleted rows dropped, `source_id` on every join) → `intermediate` (which loans need recomputing, each loan's daily status) → `analytics` dimensions, `fact_loan_snapshot` (one row per loan per day) and the three marts. Three things changed for this feature:
 
-- **Only changed loans and partitions are recomputed.** The write path records every change in `meta.entity_change_log`. Each dbt run reads the new entries and recomputes just those loans from their earliest affected date. The fact build also records which (source, office, product) partitions it touched, including the partition a loan or client moved away from, in `meta.dbt_mart_dirty`. Each mart then recomputes only those partitions from the earliest affected date. Every consumer has its own cursor: `fact_loan_snapshot` in `meta.dbt_change_cursor` and each mart in `meta.dbt_mart_cursor`. A cursor advances from that model's own successful build, never because of a test failure, and a mart never reads past the point the fact has reached. Running `dbt build -s +mart_delinquency_par` therefore leaves the other marts' cursors where they were, and they catch up on the next full build. The fact and each mart advance their own cursor in a post-hook, in the same transaction as the build, and only from the bounds that run read. `dbt run` and `dbt build` take a lease lock in `meta.dbt_run_lock` at start, so two runs (Airflow and `scripts/run_pipeline.sh`, for example) never interleave.
+- **Only changed loans and partitions are recomputed.** The write path records every change in `meta.entity_change_log`. Each dbt run reads the new entries and recomputes just those loans from their earliest affected date. The first build of a new day also recomputes the last built day, because `is_npa` is Fineract's flag only for the current day. The fact build also records which (source, office, product) partitions it touched, including the partition a loan or client moved away from, in `meta.dbt_mart_dirty`. Each mart then recomputes only those partitions from the earliest affected date. Every consumer has its own cursor: `fact_loan_snapshot` in `meta.dbt_change_cursor` and each mart in `meta.dbt_mart_cursor`. A cursor advances from that model's own successful build, never because of a test failure, and a mart never reads past the point the fact has reached. Running `dbt build -s +mart_delinquency_par` therefore leaves the other marts' cursors where they were, and they catch up on the next full build. The fact and each mart advance their own cursor in a post-hook, in the same transaction as the build, and only from the bounds that run read. `dbt run` and `dbt build` take a lease lock in `meta.dbt_run_lock` at start, so two runs (Airflow and `scripts/run_pipeline.sh`, for example) never interleave.
 - **Metrics are defined once** (`dbt/macros/metrics.sql`, catalog in `dbt/seeds/metric_definitions.csv`) and reused by every mart. A test proves the marts agree.
 - **Removed sources are detected.** `assert_no_orphan_sources_in_marts` fails if derived rows exist for a source that is no longer registered (fix it with `retire-source`, section 13).
 

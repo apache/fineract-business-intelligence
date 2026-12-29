@@ -4,7 +4,7 @@ par_30_amount,PAR 30 amount,"Principal outstanding of loans 30+ days past due (c
 par_60_amount,PAR 60 amount,Principal outstanding of loans 60+ days past due,metric_par_amount(60),currency,loan x day,risk-analytics,true,1
 par_90_amount,PAR 90 amount,Principal outstanding of loans 90+ days past due,metric_par_amount(90),currency,loan x day,risk-analytics,true,1
 par_30_ratio,PAR 30 ratio,PAR 30 amount / GLP; null when GLP is zero,"metric_ratio(par_30_amount, gross_loan_portfolio)",ratio,office x product x day,risk-analytics,true,1
-npa_amount,NPA amount,Principal outstanding of loans flagged non-performing by Fineract,metric_npa_amount,currency,loan x day,risk-analytics,true,1
+npa_amount,NPA amount,Principal outstanding of non-performing loans: flagged by Fineract today; past days use the days late and the product NPA limit,metric_npa_amount,currency,loan x day,risk-analytics,true,1
 npa_ratio,NPA ratio,NPA amount / GLP,"metric_ratio(npa_amount, gross_loan_portfolio)",ratio,office x product x day,risk-analytics,true,1
 watch_list_amount,Watch-list amount,Principal outstanding of loans 1-29 days past due,metric_watch_list_amount,currency,loan x day,risk-analytics,true,1
 performing_amount,Performing amount,Principal outstanding of loans neither PAR 30 nor watch-list,metric_performing_amount,currency,loan x day,risk-analytics,true,1
