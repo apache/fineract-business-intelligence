@@ -167,7 +167,7 @@ def test_delinquency_amounts_have_currency_neutral_formats_and_precision(bootstr
     for chart in dashboard.charts:
         assert "$" not in str(chart.params)
         for metric in chart.params.get("metrics", []):
-            if metric["label"] in {"NPA Amount", "PAR 30 Amt", "PAR 60 Amt", "PAR 90 Amt", "Outstanding Principal"}:
+            if metric["label"] in {"NPA Amount", "PAR 30-59", "PAR 60-89", "PAR 90+", "Outstanding Principal"}:
                 assert "currency_decimal_places" in metric["sqlExpression"]
                 assert "COALESCE(ROUND(" in metric["sqlExpression"]
     npa = next(chart for chart in dashboard.charts if chart.name == "NPA Exposure KPI")
@@ -175,3 +175,18 @@ def test_delinquency_amounts_have_currency_neutral_formats_and_precision(bootstr
     table = next(chart for chart in dashboard.charts if chart.name == "PAR Summary Table")
     assert "currency_code" in table.params["groupby"]
     assert table.params["column_config"]["Outstanding Principal"]["d3NumberFormat"] == ",.15~g"
+
+
+@pytest.mark.parametrize(("chart_name", "columns"), [
+    ("At-Risk Outstanding Trend", ["par_30_59_amount", "par_60_89_amount", "par_90_plus_amount"]),
+    ("Portfolio Composition Trend", [
+        "current_amount", "watch_list_amount", "par_30_59_amount", "par_60_89_amount", "par_90_plus_amount",
+    ]),
+])
+def test_stacked_trends_count_every_loan_once(bootstrapped_dashboards, chart_name, columns):
+    chart = next(c for d in bootstrapped_dashboards for c in d.charts if c.name == chart_name)
+
+    assert chart.params["stacked_style"] == "stack"
+    assert chart.datasource.name == "delinquency_par_secure_all_dates"
+    assert [f["sqlExpression"] for f in chart.params["adhoc_filters"]] == ["bucket_key = -1"]
+    assert [re.search(r"SUM\((\w+)\)", m["sqlExpression"])[1] for m in chart.params["metrics"]] == columns

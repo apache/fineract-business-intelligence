@@ -347,9 +347,9 @@ def create_delinquency_assets(owner, database: Database) -> None:
             "granularity_sqla": "snapshot_date",
             "time_grain_sqla": "P1D",
             "metrics": [
-                currency_amount_metric("PAR 30 Amt", "SUM(par_30_amount)"),
-                currency_amount_metric("PAR 60 Amt", "SUM(par_60_amount)"),
-                currency_amount_metric("PAR 90 Amt", "SUM(par_90_amount)"),
+                currency_amount_metric("PAR 30-59", "SUM(par_30_59_amount)"),
+                currency_amount_metric("PAR 60-89", "SUM(par_60_89_amount)"),
+                currency_amount_metric("PAR 90+", "SUM(par_90_plus_amount)"),
             ],
             "adhoc_filters": [ap],
             "row_limit": 5000,
@@ -460,6 +460,11 @@ def create_portfolio_assets(owner, database: Database) -> None:
         (DATASET_DIR / "portfolio_health_secure_latest.sql").read_text(encoding="utf-8"),
         owner, "snapshot_date", PORTFOLIO_COLUMNS,
     )
+    par_all_ds = ensure_dataset(
+        database, "delinquency_par_secure_all_dates",
+        (DATASET_DIR / "delinquency_par_secure_all_dates.sql").read_text(encoding="utf-8"),
+        owner, "snapshot_date", DELINQUENCY_COLUMNS, DELINQUENCY_METRICS,
+    )
     borrower_all_ds = ensure_dataset(
         database, "portfolio_borrowers_secure_all_dates",
         (DATASET_DIR / "portfolio_borrowers_secure_all_dates.sql").read_text(encoding="utf-8"),
@@ -511,10 +516,17 @@ def create_portfolio_assets(owner, database: Database) -> None:
             "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "subheader": "Average outstanding principal per active loan",
         }, owner),
-        ensure_chart("Portfolio Composition Trend", "area", all_ds, {
+        ensure_chart("Portfolio Composition Trend", "area", par_all_ds, {
             "granularity_sqla": "snapshot_date",
             "time_grain_sqla": "P1D",
-            "metrics": [performing, at_risk, nonperforming],
+            "metrics": [
+                currency_amount_metric("Performing", "SUM(current_amount)"),
+                currency_amount_metric("Watch-list", "SUM(watch_list_amount)"),
+                currency_amount_metric("PAR 30-59", "SUM(par_30_59_amount)"),
+                currency_amount_metric("PAR 60-89", "SUM(par_60_89_amount)"),
+                currency_amount_metric("PAR 90+", "SUM(par_90_plus_amount)"),
+            ],
+            "adhoc_filters": [sql_filter("bucket_key = -1")],
             "row_limit": 5000,
             "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "x_axis_format": "%b %Y",
