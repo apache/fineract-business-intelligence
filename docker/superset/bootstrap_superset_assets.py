@@ -653,6 +653,9 @@ def create_repayment_assets(owner, database: Database) -> None:
         owner, "reporting_date", REPAYMENT_COLUMNS,
     )
 
+    collected = currency_amount_metric("Collected", "SUM(actual_collected_amount)")
+    due = currency_amount_metric("Due", "SUM(contractually_due_amount)")
+
     charts = [
         ensure_chart("Collection Efficiency KPI", "big_number_total", lat_ds, {
             "metric": adhoc_metric("Efficiency %", f"({eff_expr})*100"),
@@ -661,9 +664,9 @@ def create_repayment_assets(owner, database: Database) -> None:
             "subheader": "% of due amount collected (principal + interest + fees + penalties)",
         }, owner),
         ensure_chart("Collected Amount KPI", "big_number_total", lat_ds, {
-            "metric": adhoc_metric("Collected", "SUM(actual_collected_amount)"),
-            "metrics": [adhoc_metric("Collected", "SUM(actual_collected_amount)")],
-            "number_format": "$,.0f",
+            "metric": collected,
+            "metrics": [collected],
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "subheader": "Total cash collected (principal + interest + fees + penalties)",
         }, owner),
         ensure_chart("Repayment Transactions KPI", "big_number_total", lat_ds, {
@@ -682,11 +685,11 @@ def create_repayment_assets(owner, database: Database) -> None:
             "granularity_sqla": "reporting_date",
             "time_grain_sqla": "P1D",
             "metrics": [
-                adhoc_metric("Collected", "SUM(actual_collected_amount)"),
-                adhoc_metric("Due",       "SUM(contractually_due_amount)"),
+                collected,
+                due,
             ],
             "row_limit": 5000,
-            "y_axis_format": "$,.0f",
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "zoomable": False,
             "show_brush": "no",
             "bottom_margin": 60,
@@ -705,40 +708,40 @@ def create_repayment_assets(owner, database: Database) -> None:
             "granularity_sqla": "reporting_date",
             "time_grain_sqla": "P1D",
             "metrics": [
-                adhoc_metric("Principal", "SUM(principal_collected)"),
-                adhoc_metric("Interest",  "SUM(interest_collected)"),
-                adhoc_metric("Fees",      "SUM(fee_collected)"),
-                adhoc_metric("Penalties", "SUM(penalty_collected)"),
+                currency_amount_metric("Principal", "SUM(principal_collected)"),
+                currency_amount_metric("Interest", "SUM(interest_collected)"),
+                currency_amount_metric("Fees", "SUM(fee_collected)"),
+                currency_amount_metric("Penalties", "SUM(penalty_collected)"),
             ],
             "row_limit": 5000,
-            "y_axis_format": "$,.0f",
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "stacked_style": "stack",
             "zoomable": False,
             "bottom_margin": 60,
         }, owner),
         ensure_chart("Collection Mix", "pie", lat_ds, {
             "groupby": ["office_name"],
-            "metric": adhoc_metric("Collected", "SUM(actual_collected_amount)"),
-            "metrics": [adhoc_metric("Collected", "SUM(actual_collected_amount)")],
-            "number_format": "$,.0f",
+            "metric": collected,
+            "metrics": [collected],
+            "number_format": CURRENCY_AMOUNT_FORMAT,
         }, owner),
         ensure_chart("Collected Amount by Branch", "dist_bar", lat_ds, {
             "groupby": ["office_name"],
             "metrics": [
-                adhoc_metric("Collected", "SUM(actual_collected_amount)"),
-                adhoc_metric("Due",       "SUM(contractually_due_amount)"),
+                collected,
+                due,
             ],
-            "y_axis_format": "$,.0f",
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "bottom_margin": 100,
             "left_margin": 80,
         }, owner),
         ensure_chart("Collected Amount by Product", "dist_bar", lat_ds, {
             "groupby": ["product_name"],
             "metrics": [
-                adhoc_metric("Collected", "SUM(actual_collected_amount)"),
-                adhoc_metric("Due",       "SUM(contractually_due_amount)"),
+                collected,
+                due,
             ],
-            "y_axis_format": "$,.0f",
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "bottom_margin": 150,
             "left_margin": 80,
         }, owner),
@@ -759,12 +762,12 @@ def create_repayment_assets(owner, database: Database) -> None:
             "granularity_sqla": "reporting_date",
             "time_grain_sqla": "P1D",
             "metrics": [
-                adhoc_metric("Waived",     "SUM(waived_amount)"),
-                adhoc_metric("Paid Late",  "SUM(paid_late_amount)"),
-                adhoc_metric("Paid Early", "SUM(paid_in_advance_amount)"),
+                currency_amount_metric("Waived", "SUM(waived_amount)"),
+                currency_amount_metric("Paid Late", "SUM(paid_late_amount)"),
+                currency_amount_metric("Paid Early", "SUM(paid_in_advance_amount)"),
             ],
             "row_limit": 5000,
-            "y_axis_format": "$,.0f",
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "x_axis_format": "%b %Y",
             "zoomable": False,
             "show_brush": "no",
@@ -794,21 +797,25 @@ def create_repayment_assets(owner, database: Database) -> None:
 
 
         ensure_chart("Repayment Summary Table", "table", lat_ds, {
-            "groupby": ["office_name", "product_name"],
+            "groupby": ["office_name", "product_name", "currency_code"],
             "metrics": [
-                adhoc_metric("Collected ($)",       "SUM(actual_collected_amount)"),
-                adhoc_metric("Due ($)",              "SUM(contractually_due_amount)"),
+                collected,
+                due,
                 adhoc_metric("Efficiency %",         f"ROUND(({eff_expr})*100, 2)"),
-                adhoc_metric("Principal ($)",        "SUM(principal_collected)"),
-                adhoc_metric("Interest ($)",         "SUM(interest_collected)"),
-                adhoc_metric("Waived ($)",           "SUM(waived_amount)"),
-                adhoc_metric("Penalty Charged ($)",  "SUM(overdue_penalty_charged)"),
+                currency_amount_metric("Principal", "SUM(principal_collected)"),
+                currency_amount_metric("Interest", "SUM(interest_collected)"),
+                currency_amount_metric("Waived", "SUM(waived_amount)"),
+                currency_amount_metric("Penalty Charged", "SUM(overdue_penalty_charged)"),
                 adhoc_metric("Restructured (#)",     "SUM(restructured_installment_count)"),
                 adhoc_metric("Late Count (#)",       "SUM(late_payment_count)"),
                 adhoc_metric("On-Time Count (#)",    "SUM(on_time_payment_count)"),
-                adhoc_metric("Recovery ($)",         "SUM(recovery_repayment_amount)"),
+                currency_amount_metric("Recovery", "SUM(recovery_repayment_amount)"),
                 adhoc_metric("Txns (#)",             "SUM(repayment_transaction_count)"),
             ],
+            "column_config": {
+                label: {"d3NumberFormat": CURRENCY_AMOUNT_FORMAT, "d3SmallNumberFormat": CURRENCY_AMOUNT_FORMAT}
+                for label in ("Collected", "Due", "Principal", "Interest", "Waived", "Penalty Charged", "Recovery")
+            },
             "table_timestamp_format": "%Y-%m-%d",
         }, owner),
     ]
@@ -834,7 +841,10 @@ def create_repayment_assets(owner, database: Database) -> None:
 
         {"id": "ROW-RP-TABLE",      "charts": ["Repayment Summary Table"],
          "default_width": 12, "default_height": 40},
-    ])
+    ], native_filter=dashboard_currency_filter(
+        lat_ds.id, [chart.id for chart in charts],
+        dashboard_slug="repayment-behavior", dashboard_name="Repayment Behavior",
+    ))
     print("[assets] Repayment Behavior dashboard created.")
 
 

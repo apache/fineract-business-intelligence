@@ -222,6 +222,7 @@ REPAYMENT_COLUMNS: list[dict] = [
     {"name": "product_id",                            "type": "BIGINT"},
     {"name": "product_name",                          "type": "TEXT"},
     {"name": "currency_code",                         "type": "TEXT"},
+    {"name": "currency_decimal_places",                         "type": "INTEGER"},
     {"name": "repayment_transaction_count",           "type": "BIGINT"},
     {"name": "repaid_loan_count",                     "type": "BIGINT"},
     {"name": "repaying_borrower_count",               "type": "BIGINT"},

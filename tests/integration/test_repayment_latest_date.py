@@ -27,17 +27,22 @@ def repayment_connection():
         conn.run("BEGIN")
         conn.run(
             "CREATE TEMP TABLE latest_repayment_fixture (source_id text, reporting_date date, office_id bigint, "
-            "repayment_transaction_count bigint, total_installments_due bigint, recovery_repayment_amount numeric) "
-            "ON COMMIT DROP"
+            "repayment_transaction_count bigint, total_installments_due bigint, recovery_repayment_amount numeric, "
+            "tenant_id text, product_id bigint, currency_code text) ON COMMIT DROP"
         )
         conn.run(
-            "INSERT INTO latest_repayment_fixture VALUES "
+            "INSERT INTO latest_repayment_fixture (source_id, reporting_date, office_id, "
+            "repayment_transaction_count, total_installments_due, recovery_repayment_amount) VALUES "
             "('bank-a', '2026-12-07', 1, 3, 2, 0), "
             "('bank-a', '2026-12-11', 1, 0, 0, 7600), "
             "('bank-a', '2999-12-31', 1, 1, 1, 0), "
             "('bank-b', '2026-12-08', 1, 0, 1, 0), "
             "('bank-c', '2026-12-09', 1, 1, 0, 500), "
             "('bank-c', '2026-12-09', 2, 0, 0, 200)"
+        )
+        conn.run(
+            "CREATE TEMP TABLE repayment_precision_fixture (source_id text, tenant_id text, product_id bigint, "
+            "currency_code text, currency_decimal_places integer) ON COMMIT DROP"
         )
         yield conn
     finally:
@@ -51,6 +56,7 @@ def _rows(conn, source_id: str) -> list[tuple]:
     query = _render("repayment_behavior_secure_latest.sql", "admin")
     assert "analytics.mart_repayment_behavior" in query
     query = query.replace("analytics.mart_repayment_behavior", "pg_temp.latest_repayment_fixture")
+    query = query.replace("analytics.dim_loan_product_currency", "pg_temp.repayment_precision_fixture")
     return sorted((row[1], row[2]) for row in conn.run(query) if row[0] == source_id)
 
 
