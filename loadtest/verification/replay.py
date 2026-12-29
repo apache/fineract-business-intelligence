@@ -27,11 +27,13 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from loadtest.verification.diagnostics import amount, assess_source, diagnose
+from loadtest.verification.reconcile import principal_breakdown, source_transactions, transaction_differences
 
 
 def render(value: Any, context: dict) -> Any:
@@ -118,7 +120,11 @@ def replay(
     context: dict,
     record: Any,
     checkpoint: list[str] | None,
+    *,
+    reconcile: bool = False,
 ) -> None:
+    if reconcile and not checkpoint:
+        raise ValueError("Transaction reconciliation requires a BI checkpoint")
     if fixture["schema_version"] != 1:
         raise ValueError("Unsupported fixture version")
     validate_checks(fixture)
@@ -145,7 +151,8 @@ def replay(
         if "expected" not in step:
             continue
         expected = step["expected"]
-        loan = client.call("GET", f"/loans/{context['loan_id']}")
+        loan_path = f"/loans/{context['loan_id']}"
+        loan = client.call("GET", loan_path + ("?associations=transactions" if reconcile else ""))
         if loan["currency"]["code"] != expected["currency"]:
             record(
                 {
@@ -172,6 +179,20 @@ def replay(
                 "expected": expected,
             }
         )
+        if reconcile:
+            try:
+                history = source_transactions(loan["transactions"], expected["currency"])
+            except (KeyError, TypeError, ValueError) as error:
+                record({"stage": step["name"], "reconciliation": {"outcome": "INCOMPLETE", "layer": "source_history"}})
+                raise ValueError("Cannot reconcile source transaction history") from error
+            breakdown = principal_breakdown(history)
+            record({"stage": step["name"], "principal_breakdown": breakdown})
+            if breakdown["outstanding"] != amount(loan["summary"]["principalOutstanding"]):
+                record(
+                    {"stage": step["name"], "reconciliation": {"outcome": "SOURCE_MISMATCH", "layer": "source_history"}}
+                )
+                raise ValueError("Source transaction principal differs from the API loan balance")
+            event["reconcile"] = True
         if checkpoint:
             try:
                 completed = subprocess.run(
@@ -235,9 +256,35 @@ def replay(
                 context["business_date"],
                 expected["currency"],
             )
-            record({"stage": step["name"], "diagnosis": asdict(result)})
             if result.outcome != "VERIFIED":
+                record({"stage": step["name"], "diagnosis": asdict(result)})
                 raise ValueError(f"{result.outcome}: {result.detail}")
+            if reconcile:
+                try:
+                    differences = transaction_differences(history, values.pop("raw_transactions", None))
+                except (TypeError, ValueError) as error:
+                    record(
+                        {
+                            "stage": step["name"],
+                            "reconciliation": {"outcome": "INCOMPLETE", "layer": "raw_transactions"},
+                        }
+                    )
+                    raise ValueError("Cannot reconcile warehouse transaction history") from error
+                matched = not any(differences.values())
+                record(
+                    {
+                        "stage": step["name"],
+                        "reconciliation": {
+                            "outcome": "MATCH" if matched else "WAREHOUSE_MISMATCH",
+                            "layer": "raw_transactions",
+                            "transaction_count": len(history),
+                            **differences,
+                        },
+                    }
+                )
+                if not matched:
+                    raise ValueError("Warehouse transaction records differ from Fineract")
+            record({"stage": step["name"], "diagnosis": asdict(result)})
             record({"stage": step["name"], "bi": values})
     record(
         {"complete": True, "bi_checked": checkpoint is not None, "checks_passed": checks_passed, "ids": dict(context)}
@@ -255,36 +302,61 @@ def main() -> None:
         help="Explicit server business date when the business-date API is disabled",
     )
     parser.add_argument("--office-id", type=int, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--check-setup", action="store_true", help="Check configuration and credentials without replay")
     checkpoints = parser.add_mutually_exclusive_group()
     checkpoints.add_argument("--verify-bi", action="store_true", help="Use BI’s PostgreSQL checkpoint adapter")
+    checkpoints.add_argument("--reconcile", action="store_true", help="Verify BI and reconcile transaction history")
     checkpoints.add_argument(
         "--checkpoint",
         type=Path,
         help="JSON file containing a BI checkpoint command argv array",
     )
     args = parser.parse_args()
+    if not args.check_setup and args.output is None:
+        parser.error("--output is required to replay a fixture")
+    if args.office_id <= 0:
+        parser.error("--office-id must be positive")
     url = urlsplit(args.base_url)
     if url.hostname not in {"localhost", "127.0.0.1", "::1"} or url.scheme not in {
         "http",
         "https",
     }:
         parser.error("Use a loopback URL for a disposable Fineract instance")
-    if args.verify_bi:
+    if args.verify_bi or args.reconcile:
         from loadtest.verification.checkpoint import CheckpointConfig
 
         try:
-            CheckpointConfig.from_env()
-        except (KeyError, ValueError):
+            config = CheckpointConfig.from_env()
+        except KeyError as error:
+            parser.error(f"Missing checkpoint environment variable {error.args[0]}")
+        except ValueError:
             parser.error("Set valid PostgreSQL checkpoint configuration before replaying a history")
-    client = Client(args.base_url, args.tenant)
-    dates = client.call("GET", "/businessdate")
+    try:
+        fixture = json.loads(args.fixture.read_text(encoding="utf-8"))
+        if fixture["schema_version"] != 1:
+            raise ValueError("Unsupported fixture version")
+        validate_checks(fixture)
+    except (OSError, AttributeError, KeyError, TypeError, ValueError) as error:
+        parser.error(f"Invalid fixture: {error}")
+    try:
+        client = Client(args.base_url, args.tenant)
+        dates = client.call("GET", "/businessdate")
+    except KeyError as error:
+        parser.error(f"Missing API environment variable {error.args[0]}")
+    except HTTPError as error:
+        parser.error(f"Fineract business-date request returned HTTP {error.code}. Check URL, credentials and tenant.")
+    except (URLError, OSError):
+        parser.error("Cannot reach the Fineract API. Check --base-url and the local instance.")
     active_date = next(
         (date(*row["date"]).isoformat() for row in dates if row["type"] == "BUSINESS_DATE"),
         None,
     )
     if args.business_date:
-        date.fromisoformat(args.business_date)
+        try:
+            date.fromisoformat(args.business_date)
+        except ValueError:
+            parser.error("--business-date must be a valid ISO date")
         if active_date and args.business_date != active_date:
             parser.error("Explicit date disagrees with the server business date")
     business_date = active_date or args.business_date
@@ -302,15 +374,25 @@ def main() -> None:
         not isinstance(command, list) or not command or not all(isinstance(item, str) for item in command)
     ):
         parser.error("Checkpoint must be a nonempty JSON array of command arguments")
-    if args.verify_bi:
+    if args.verify_bi or args.reconcile:
         command = [sys.executable, "-m", "loadtest.verification.checkpoint"]
+    if args.check_setup:
+        if args.verify_bi or args.reconcile:
+            from loadtest.verification.checkpoint import check_setup
+
+            try:
+                check_setup(config, args.source_id, args.office_id, reconcile=args.reconcile)
+            except ValueError as error:
+                parser.error(str(error))
+        print(f"Setup checks passed for {fixture['id']} on {business_date}. No fixture steps were run.")
+        return
     with args.output.open("x", encoding="utf-8") as stream:
 
         def record(event: dict) -> None:
             stream.write(json.dumps(event, default=str) + "\n")
             stream.flush()
 
-        replay(json.loads(args.fixture.read_text(encoding="utf-8")), client, context, record, command)
+        replay(fixture, client, context, record, command, reconcile=args.reconcile)
     print(f"Replay passed; evidence: {args.output}; BI checked: {command is not None}")
 
 

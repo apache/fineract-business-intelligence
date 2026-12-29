@@ -102,6 +102,48 @@ def _one(cursor: Any, sql: str, params: tuple) -> Any:
     return rows[0][0]
 
 
+def _report_sql(username: str) -> str:
+    template = Path(__file__).resolve().parents[2] / "superset/datasets/portfolio_health_secure_latest.sql"
+    return (
+        Environment(undefined=StrictUndefined)
+        .from_string(template.read_text(encoding="utf-8"))
+        .render(
+            current_username=lambda: username,
+        )
+        .strip()
+        .rstrip(";")
+    )
+
+
+def check_setup(config: CheckpointConfig, source_id: str, office_id: int, *, reconcile: bool) -> None:
+    try:
+        with closing(connect(config.warehouse)) as warehouse, closing(warehouse.cursor()) as cursor:
+            cursor.execute("SET TRANSACTION READ ONLY")
+            cursor.execute("SELECT principal_outstanding_derived FROM raw.raw_m_loan LIMIT 0")
+            cursor.execute("SELECT principal_outstanding FROM analytics.fact_loan_snapshot LIMIT 0")
+            if reconcile:
+                cursor.execute(
+                    "SELECT id, transaction_type_enum, amount, is_reversed FROM raw.raw_m_loan_transaction LIMIT 0"
+                )
+    except Exception as error:
+        raise ValueError("Check warehouse credentials and read access to raw and dbt tables") from error
+    try:
+        with closing(connect(config.report)) as report, closing(report.cursor()) as cursor:
+            cursor.execute("SET TRANSACTION READ ONLY")
+            cursor.execute(
+                "SELECT meta.is_admin_user(%s) OR EXISTS ("
+                "SELECT 1 FROM meta.user_scope(%s) s WHERE s.source_id=%s "
+                "AND (s.office_id IS NULL OR s.office_id=%s))",
+                (config.username, config.username, source_id, office_id),
+            )
+            allowed = cursor.fetchone()[0]
+            cursor.execute("SELECT gross_loan_portfolio FROM (" + _report_sql(config.username) + ") AS report LIMIT 0")
+    except Exception as error:
+        raise ValueError("Check report credentials and access to the Portfolio Health dataset") from error
+    if not allowed:
+        raise ValueError("BI_VERIFY_USERNAME cannot read the requested source and office")
+
+
 def observe(event: dict, config: CheckpointConfig) -> dict:
     scope = Scope.from_event(event)
     if config.refresh:
@@ -113,16 +155,8 @@ def observe(event: dict, config: CheckpointConfig) -> dict:
             capture_output=True,
             timeout=config.refresh_timeout,
         )
-    template = Path(__file__).resolve().parents[2] / "superset/datasets/portfolio_health_secure_latest.sql"
-    sql = (
-        Environment(undefined=StrictUndefined)
-        .from_string(template.read_text(encoding="utf-8"))
-        .render(
-            current_username=lambda: config.username,
-        )
-        .strip()
-        .rstrip(";")
-    )
+    sql = _report_sql(config.username)
+    transactions = {}
     with closing(connect(config.warehouse)) as warehouse, closing(warehouse.cursor()) as cursor:
         cursor.execute("SET TRANSACTION READ ONLY")
         raw = _one(
@@ -139,6 +173,16 @@ def observe(event: dict, config: CheckpointConfig) -> dict:
             "AND currency_code=%s AND snapshot_date=%s",
             (scope.source_id, scope.tenant_id, scope.loan_id, scope.product_id, scope.currency, scope.snapshot_date),
         )
+        if event.get("reconcile"):
+            cursor.execute(
+                "SELECT id, transaction_type_enum, amount, is_reversed FROM raw.raw_m_loan_transaction "
+                "WHERE source_id=%s AND tenant_id=%s AND loan_id=%s AND NOT _is_deleted ORDER BY id",
+                (scope.source_id, scope.tenant_id, scope.loan_id),
+            )
+            transactions["raw_transactions"] = [
+                [transaction_id, type_id, str(value), reversed_entry]
+                for transaction_id, type_id, value, reversed_entry in cursor.fetchall()
+            ]
     with closing(connect(config.report)) as report, closing(report.cursor()) as cursor:
         cursor.execute("SET TRANSACTION READ ONLY")
         principal = _one(
@@ -155,6 +199,7 @@ def observe(event: dict, config: CheckpointConfig) -> dict:
         "currency": scope.currency,
         "snapshot_date": scope.snapshot_date,
         "scope": scope.identity(),
+        **transactions,
     }
 
 

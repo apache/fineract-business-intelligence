@@ -1,0 +1,180 @@
+{
+  "_license": [
+    "Licensed to the Apache Software Foundation (ASF) under one or more",
+    "contributor license agreements. See the NOTICE file distributed with",
+    "this work for additional information regarding copyright ownership.",
+    "The ASF licenses this file to You under the Apache License, Version 2.0",
+    "(the \"License\"); you may not use this file except in compliance with",
+    "the License. You may obtain a copy of the License at",
+    "",
+    "    http://www.apache.org/licenses/LICENSE-2.0",
+    "",
+    "Unless required by applicable law or agreed to in writing, software",
+    "distributed under the License is distributed on an \"AS IS\" BASIS,",
+    "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.",
+    "See the License for the specific language governing permissions and",
+    "limitations under the License."
+  ],
+  "schema_version": 1,
+  "id": "FINERACT-3595-principal-only",
+  "description": "Interest-free variant of FINERACT-3595: approve 1000, disburse 600, repay 155, write off remaining principal.",
+  "inputs": [
+    "business_date",
+    "office_id",
+    "tenant_id",
+    "source_id",
+    "run_id"
+  ],
+  "steps": [
+    {
+      "name": "create_client",
+      "method": "POST",
+      "path": "/clients",
+      "body": {
+        "locale": "en",
+        "dateFormat": "yyyy-MM-dd",
+        "officeId": "${office_id}",
+        "firstname": "HistoryFixture",
+        "lastname": "${run_id}",
+        "legalFormId": 1,
+        "active": true,
+        "activationDate": "${business_date}"
+      },
+      "capture": {
+        "client_id": "resourceId"
+      }
+    },
+    {
+      "name": "create_product",
+      "method": "POST",
+      "path": "/loanproducts",
+      "body": {
+        "locale": "en",
+        "dateFormat": "yyyy-MM-dd",
+        "principal": 1000,
+        "numberOfRepayments": 5,
+        "repaymentEvery": 1,
+        "repaymentFrequencyType": 2,
+        "interestRatePerPeriod": 0,
+        "amortizationType": 1,
+        "interestType": 0,
+        "interestCalculationPeriodType": 0,
+        "transactionProcessingStrategyCode": "mifos-standard-strategy",
+        "name": "History ${run_id}",
+        "shortName": "${run_id}",
+        "currencyCode": "USD",
+        "digitsAfterDecimal": 2,
+        "inMultiplesOf": 0,
+        "installmentAmountInMultiplesOf": 1,
+        "interestRateFrequencyType": 2,
+        "daysInYearType": 1,
+        "daysInMonthType": 1,
+        "isInterestRecalculationEnabled": false,
+        "accountingRule": 1,
+        "multiDisburseLoan": true,
+        "maxTrancheCount": 10,
+        "disallowExpectedDisbursements": true,
+        "outstandingLoanBalance": 10000
+      },
+      "capture": {
+        "product_id": "resourceId"
+      }
+    },
+    {
+      "name": "create_loan",
+      "method": "POST",
+      "path": "/loans",
+      "body": {
+        "locale": "en",
+        "dateFormat": "yyyy-MM-dd",
+        "principal": 1000,
+        "numberOfRepayments": 5,
+        "repaymentEvery": 1,
+        "repaymentFrequencyType": 2,
+        "interestRatePerPeriod": 0,
+        "amortizationType": 1,
+        "interestType": 0,
+        "interestCalculationPeriodType": 0,
+        "transactionProcessingStrategyCode": "mifos-standard-strategy",
+        "clientId": "${client_id}",
+        "productId": "${product_id}",
+        "loanType": "individual",
+        "loanTermFrequency": 5,
+        "loanTermFrequencyType": 2,
+        "submittedOnDate": "${business_date}",
+        "expectedDisbursementDate": "${business_date}"
+      },
+      "capture": {
+        "loan_id": "resourceId"
+      }
+    },
+    {
+      "name": "approve",
+      "method": "POST",
+      "path": "/loans/${loan_id}?command=approve",
+      "body": {
+        "locale": "en",
+        "dateFormat": "yyyy-MM-dd",
+        "approvedOnDate": "${business_date}"
+      }
+    },
+    {
+      "name": "disbursement",
+      "method": "POST",
+      "path": "/loans/${loan_id}?command=disburse",
+      "body": {
+        "locale": "en",
+        "dateFormat": "yyyy-MM-dd",
+        "actualDisbursementDate": "${business_date}",
+        "transactionAmount": 600
+      },
+      "expected": {
+        "principalOutstanding": "600",
+        "currency": "USD",
+        "grossLoanPortfolio": "600"
+      }
+    },
+    {
+      "name": "repayment",
+      "method": "POST",
+      "path": "/loans/${loan_id}/transactions?command=repayment",
+      "body": {
+        "locale": "en",
+        "dateFormat": "yyyy-MM-dd",
+        "transactionDate": "${business_date}",
+        "transactionAmount": 155
+      },
+      "capture": {
+        "repayment_id": "resourceId"
+      },
+      "expected": {
+        "principalOutstanding": "445",
+        "currency": "USD",
+        "grossLoanPortfolio": "445"
+      },
+      "checks": [
+        {
+          "path": "/loans/${loan_id}/transactions/${repayment_id}",
+          "equals": {
+            "manuallyReversed": false
+          }
+        }
+      ]
+    },
+    {
+      "name": "writeoff",
+      "method": "POST",
+      "path": "/loans/${loan_id}/transactions?command=writeoff",
+      "body": {
+        "locale": "en",
+        "dateFormat": "yyyy-MM-dd",
+        "transactionDate": "${business_date}"
+      },
+      "expected": {
+        "principalOutstanding": "0.00",
+        "currency": "USD",
+        "grossLoanPortfolio": "0.00"
+      }
+    }
+  ]
+}

@@ -26,6 +26,65 @@ them for inspection. It never retries POST requests or changes the global busine
 date. The original proposal was discussed on dev@ as “End to end report verification
 for Fineract BI”; this local implementation is an initial Gross Loan Portfolio slice.
 
+## Quick start for maintainers
+
+Start a disposable Fineract and BI stack using the repository quickstart.
+Use a clean source or isolated test tenant. Register that source for Python
+extraction and complete one successful pipeline run so the raw and dbt tables
+exist. Pause scheduled refreshes for this test stack while running the fixture.
+
+From the BI checkout, activate the Python environment used to run the extractor
+and dbt. Load the Fineract and warehouse credentials privately. The
+[checkpoint configuration](#postgresql-checkpoint-configuration) below lists
+the read credentials. For the bundled refresh, also load the extractor's
+configured source and writer settings and dbt's `PGHOST`, `PGPORT`,
+`PGDATABASE`, `PGUSER` and `PGPASSWORD` for the same disposable warehouse.
+Install dbt packages once with `dbt deps --project-dir dbt --profiles-dir dbt`.
+If bootstrapping with host commands, use the same environment for the first
+successful pipeline run:
+
+```bash
+python -m extractor.cli backfill --source-id "$BI_SOURCE_ID"
+dbt build --project-dir dbt --profiles-dir dbt
+```
+
+The extractor normally requires a successful Close of Business (COB) run.
+On a brand-new disposable tenant with no COB history, complete COB first or
+set `COB_GATE_ENABLED=false` for the isolated replay. Retain the normal gate
+for shared environments.
+
+```bash
+export BI_VERIFY_REFRESH_ARGV='["python","-m","loadtest.verification.refresh"]'
+replay_args=(
+  --base-url "$FINERACT_BASE_URL"
+  --tenant "$FINERACT_TENANT"
+  --source-id "$BI_SOURCE_ID"
+  --office-id "$FINERACT_OFFICE_ID"
+  --reconcile
+)
+
+python -m loadtest.verification.replay "${replay_args[@]}" --check-setup
+python -m loadtest.verification.replay "${replay_args[@]}" --output reversal-evidence.jsonl
+```
+
+Set `FINERACT_BASE_URL` to the loopback API v1 endpoint, such as
+`http://127.0.0.1:8443/fineract-provider/api/v1` for a local HTTP setup.
+`BI_SOURCE_ID` must match the registered source. When the business-date API
+is disabled, add `--business-date YYYY-MM-DD` with the server's current date
+to both commands.
+
+The setup check validates the fixture and reads the API business date, warehouse
+tables, and report dataset. It checks that the configured report identity can
+see the requested office and source. It creates no records, executes no refresh
+and writes no journal. A successful check confirms read access. The replay
+itself verifies loan creation, pipeline progress and reporting.
+
+The bundled refresh backfills the selected source on disbursement, extracts
+incrementally after later steps, and runs a full-project `dbt build` after each
+successful extraction. The Python and dbt executables must be in the same
+environment. If your stack runs the extractor and dbt in containers or uses a
+different ingestion path, use an operator-provided refresh command instead.
+
 ## Run a history
 
 Set `FINERACT_USERNAME` and `FINERACT_PASSWORD` privately in your environment.
@@ -44,8 +103,59 @@ expecting principal/GLP of 1,000 → 800 → 1,000. Use
 `--fixture loadtest/verification/scenario-writeoff.json` for 1,000 → 800 → 0;
 its own checks assert written-off status, principal written off and the unchanged
 repayment reversal flag. Checks belong to each fixture, not to the runner.
-Without `--verify-bi`, this is a REST-only replay; the journal explicitly records
-`bi_checked=false`, even on completion. Output files must not already exist.
+A REST-only replay records `bi_checked=false` even on completion. Output files
+must not already exist.
+
+## Reconcile transaction history
+
+Use `--reconcile` in place of `--verify-bi` with either bundled fixture. The
+runner reads the loan's transaction history at each money checkpoint and
+reconstructs outstanding principal from disbursements, principal repayments and
+principal write-offs. Reversed entries contribute zero. The journal records
+the breakdown and compares it with the Fineract API loan balance.
+
+After the normal BI checks, the runner compares live transaction IDs, types,
+amounts and reversal flags with the warehouse rows for that source, tenant and
+loan. A discrepancy reports missing, extra, changed or duplicate IDs and stops
+the replay. This catches stale transaction details even when the outstanding
+balance agrees.
+
+Use this prototype for the bundled interest-free fixtures. Other transaction
+types and non-principal repayment or write-off amounts fail as incomplete.
+The replay creates synthetic loans. A read-only check of existing loan books
+and general ledger reconciliation would require separate support.
+
+### Compare a historical regression
+
+`scenario-fineract-3595.json` is an interest-free reproduction of the cumulative
+multi-disbursement write-off bug. It approves USD 1,000, disburses USD 600,
+repays USD 155 and expects a write-off of USD 445. Run it on disposable local
+Fineract before and after applying the candidate fix. Use the same business
+date and a clean source or separate test scope for each run. With the
+`replay_args` above pointed at the baseline instance, run:
+
+```bash
+fixture=loadtest/verification/scenario-fineract-3595.json
+python -m loadtest.verification.replay "${replay_args[@]}" --fixture "$fixture" --check-setup
+python -m loadtest.verification.replay "${replay_args[@]}" --fixture "$fixture" --output before.jsonl
+```
+
+The baseline should exit nonzero at write-off. Check that `before.jsonl`
+records `SOURCE_MISMATCH` at `source_history`, with API principal zero and
+reconstructed principal −155. Keep the journal. Point the environment and
+`replay_args` at the candidate instance, run the same setup check, and repeat
+with `--output after.jsonl`. The candidate should verify all three
+checkpoints and record a write-off of USD 445.
+
+```bash
+python -m loadtest.verification.compare before.jsonl after.jsonl
+```
+
+The comparison runs offline. It displays API principal, reconstructed principal,
+write-off amounts and the first recorded failing layer. It exits successfully
+only when the candidate journal completes with verified BI and reconciliation
+checkpoints. The comparison checks the fixture ID, business date and overlapping
+expected balances. Use the same fixture file for both executions.
 
 ## PostgreSQL checkpoint configuration
 
