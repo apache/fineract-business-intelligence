@@ -16,11 +16,17 @@
 with expected as (
     select
         s.source_id,
+        s.tenant_id,
+        s.duedate as reporting_date,
+        c.office_id,
+        l.product_id,
+        l.currency_code,
+        c.client_hash,
         sum(
             coalesce(s.principal_amount, 0) + coalesce(s.interest_amount, 0)
             + coalesce(s.fee_charges_amount, 0) + coalesce(s.penalty_charges_amount, 0)
-        ) as due_amount,
-        count(*) as installments
+        ) as expected_amount,
+        count(*) as expected_installments
     from {{ ref('stg_m_loan_repayment_schedule') }} s
     inner join {{ ref('stg_m_loan') }} l
         on
@@ -42,26 +48,47 @@ with expected as (
             l.source_id = p.source_id
             and l.tenant_id = p.tenant_id
             and l.product_id = p.product_id
-    group by s.source_id
+    group by 1, 2, 3, 4, 5, 6, 7
 ),
 
 actual as (
     select
         source_id,
-        sum(contractually_due_amount) as due_amount,
-        sum(total_installments_due) as installments
+        tenant_id,
+        reporting_date,
+        office_id,
+        product_id,
+        currency_code,
+        client_hash,
+        sum(contractually_due_amount) as actual_amount,
+        sum(total_installments_due) as actual_installments
     from {{ ref('mart_repayment_behavior') }}
-    group by source_id
+    where total_installments_due > 0 or contractually_due_amount <> 0
+    group by 1, 2, 3, 4, 5, 6, 7
 )
 
 select
     coalesce(e.source_id, a.source_id) as source_id,
-    e.due_amount as schedule_due_amount,
-    a.due_amount as mart_due_amount,
-    e.installments as schedule_installments,
-    a.installments as mart_installments
+    coalesce(e.tenant_id, a.tenant_id) as tenant_id,
+    coalesce(e.reporting_date, a.reporting_date) as reporting_date,
+    coalesce(e.office_id, a.office_id) as office_id,
+    coalesce(e.product_id, a.product_id) as product_id,
+    coalesce(e.currency_code, a.currency_code) as currency_code,
+    coalesce(e.client_hash, a.client_hash) as client_hash,
+    e.expected_amount,
+    a.actual_amount,
+    e.expected_installments,
+    a.actual_installments
 from expected e
-full outer join actual a on e.source_id = a.source_id
+full outer join actual a
+    on
+        e.source_id = a.source_id
+        and e.tenant_id = a.tenant_id
+        and e.reporting_date = a.reporting_date
+        and e.office_id = a.office_id
+        and e.product_id = a.product_id
+        and e.currency_code = a.currency_code
+        and e.client_hash = a.client_hash
 where
-    abs(coalesce(e.due_amount, 0) - coalesce(a.due_amount, 0)) > 0.01
-    or coalesce(e.installments, 0) <> coalesce(a.installments, 0)
+    abs(coalesce(e.expected_amount, 0) - coalesce(a.actual_amount, 0)) > 0.005
+    or coalesce(e.expected_installments, 0) <> coalesce(a.actual_installments, 0)
