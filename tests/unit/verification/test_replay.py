@@ -20,6 +20,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from loadtest.verification.diagnostics import assess_source
 from loadtest.verification.replay import render, replay
 
@@ -156,8 +158,6 @@ def test_wrong_source_currency_stops_before_checkpoint():
     records = []
     client = WrongCurrency()
     with patch("loadtest.verification.replay.subprocess.run") as checkpoint:
-        import pytest
-
         with pytest.raises(ValueError, match="currency"):
             replay(
                 FIXTURE,
@@ -178,8 +178,6 @@ def test_wrong_source_currency_stops_before_checkpoint():
 
 
 def test_missing_builtin_configuration_fails_before_api_calls(monkeypatch):
-    import pytest
-
     from loadtest.verification import replay as runner
 
     monkeypatch.delenv("WAREHOUSE_DB_HOST", raising=False)
@@ -205,3 +203,69 @@ def test_missing_builtin_configuration_fails_before_api_calls(monkeypatch):
         runner.main()
     assert error.value.code == 2
     client.assert_not_called()
+
+
+def test_setup_check_does_not_replay_or_create_a_journal(monkeypatch, tmp_path):
+    from loadtest.verification import checkpoint
+    from loadtest.verification import replay as runner
+
+    output = tmp_path / "evidence.jsonl"
+    monkeypatch.setattr(
+        runner.sys,
+        "argv",
+        [
+            "replay", "--base-url", "http://127.0.0.1:12345/api/v1",
+            "--tenant", "default", "--source-id", "test", "--office-id", "1",
+            "--output", str(output), "--reconcile", "--check-setup",
+        ],
+    )
+    with (
+        patch.object(runner, "Client") as client,
+        patch.object(checkpoint.CheckpointConfig, "from_env") as config,
+        patch.object(checkpoint, "check_setup") as setup,
+        patch.object(runner, "replay") as replay_fixture,
+    ):
+        client.return_value.call.return_value = [{"type": "BUSINESS_DATE", "date": [2026, 12, 20]}]
+        runner.main()
+
+    client.return_value.call.assert_called_once_with("GET", "/businessdate")
+    setup.assert_called_once_with(config.return_value, "test", 1, reconcile=True)
+    replay_fixture.assert_not_called()
+    assert not output.exists()
+
+
+def test_reconciliation_stops_on_transaction_mismatch_with_matching_balances():
+    class HistoryClient(FakeClient):
+        def call(self, method, path, body=None):
+            response = super().call(method, path, body)
+            if "?associations=transactions" in path:
+                response["transactions"] = [
+                    {"id": 42, "type": {"id": 1}, "amount": 1000,
+                     "manuallyReversed": False, "currency": {"code": "USD"}}
+                ]
+            return response
+
+    response = {
+        "raw_principal": "1000",
+        "snapshot_principal": "1000",
+        "report_principal": "1000",
+        "currency": "USD",
+        "snapshot_date": "2026-12-20",
+        "scope": {"source_id": "test", "tenant_id": "default", "product_id": 42},
+        "raw_transactions": [[42, 1, "1000", True]],
+    }
+    client = HistoryClient()
+    records = []
+    context = {"run_id": "fixture1", "business_date": "2026-12-20", "office_id": 1,
+               "source_id": "test", "tenant_id": "default"}
+    with (
+        patch("loadtest.verification.replay.subprocess.run",
+              return_value=SimpleNamespace(returncode=0, stdout=json.dumps(response))),
+        pytest.raises(ValueError, match="Warehouse transaction records differ"),
+    ):
+        replay(FIXTURE, client, context, records.append, ["checkpoint"], reconcile=True)
+
+    assert records[-1]["reconciliation"]["changed"] == [42]
+    assert records[-1]["reconciliation"]["outcome"] == "WAREHOUSE_MISMATCH"
+    assert not any("command=repayment" in path for _, path, _ in client.calls)
+    assert not any(record.get("complete") or "diagnosis" in record for record in records)

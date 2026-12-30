@@ -23,6 +23,7 @@ import pytest
 from controlplane.db import PgConfig, connect
 from loadtest.verification.checkpoint import CheckpointConfig, observe
 from loadtest.verification.diagnostics import diagnose
+from loadtest.verification.reconcile import source_transactions, transaction_differences
 
 
 @pytest.fixture
@@ -47,6 +48,8 @@ def warehouse():
         "CREATE SCHEMA IF NOT EXISTS meta",
         "CREATE TABLE IF NOT EXISTS raw.raw_m_loan (source_id text, tenant_id text, id bigint, product_id bigint, "
         "currency_code text, principal_outstanding_derived numeric, _is_deleted boolean)",
+        "CREATE TABLE IF NOT EXISTS raw.raw_m_loan_transaction (source_id text, tenant_id text, loan_id bigint, "
+        "id bigint, transaction_type_enum int, amount numeric, is_reversed boolean, _is_deleted boolean)",
         "CREATE TABLE IF NOT EXISTS analytics.fact_loan_snapshot (source_id text, tenant_id text, loan_id bigint, "
         "product_id bigint, currency_code text, snapshot_date date, principal_outstanding numeric)",
         "CREATE TABLE IF NOT EXISTS analytics.mart_portfolio_health (source_id text, tenant_id text, "
@@ -62,7 +65,12 @@ def warehouse():
     try:
         yield cfg, cursor, sid
     finally:
-        for table in ["raw.raw_m_loan", "analytics.fact_loan_snapshot", "analytics.mart_portfolio_health"]:
+        for table in (
+            "raw.raw_m_loan",
+            "raw.raw_m_loan_transaction",
+            "analytics.fact_loan_snapshot",
+            "analytics.mart_portfolio_health",
+        ):
             cursor.execute("DELETE FROM " + table + " WHERE source_id=%s", (sid,))
         cursor.close()
         conn.close()
@@ -189,3 +197,36 @@ def test_checkpoint_process_works_without_container_commands(warehouse, tmp_path
     result = json.loads(completed.stdout)
     assert result["raw_principal"] == result["snapshot_principal"] == result["report_principal"] == "800"
     assert result["scope"] == {"source_id": sid, "tenant_id": "default", "product_id": 42}
+
+
+def test_matching_balances_do_not_hide_a_stale_reversal_flag(warehouse):
+    cfg, cursor, sid = warehouse
+    populate(cursor, sid, "1000", "1000", "1000")
+    cursor.execute(
+        "INSERT INTO raw.raw_m_loan_transaction VALUES "
+        "(%s, 'default', 99, 10, 1, 1000, false, false), "
+        "(%s, 'default', 99, 11, 2, 200, false, false), "
+        "(%s, 'default', 99, 12, 2, 300, false, true), "
+        "(%s, 'other', 99, 13, 2, 400, true, false), "
+        "(%s, 'default', 100, 14, 2, 500, false, false)",
+        (sid, sid, sid, sid, sid),
+    )
+    history = source_transactions([
+        {"id": 10, "type": {"id": 1}, "amount": 1000, "manuallyReversed": False, "currency": {"code": "USD"}},
+        {"id": 11, "type": {"id": 2}, "amount": 200, "principalPortion": 200,
+         "manuallyReversed": True, "currency": {"code": "USD"}},
+    ], "USD")
+    event = {**payload(sid), "reconcile": True}
+    config = CheckpointConfig(cfg, cfg, "admin")
+    result = observe(event, config)
+    assert result["raw_principal"] == result["snapshot_principal"] == result["report_principal"] == "1000"
+    assert transaction_differences(history, result["raw_transactions"]) == {
+        "missing": [], "extra": [], "changed": [11], "duplicates": [],
+    }
+
+    cursor.execute(
+        "UPDATE raw.raw_m_loan_transaction SET is_reversed=true WHERE source_id=%s AND id=11",
+        (sid,),
+    )
+    result = observe(event, config)
+    assert not any(transaction_differences(history, result["raw_transactions"]).values())
