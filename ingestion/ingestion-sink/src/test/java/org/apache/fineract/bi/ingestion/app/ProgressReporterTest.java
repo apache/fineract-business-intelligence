@@ -21,6 +21,8 @@ package org.apache.fineract.bi.ingestion.app;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -37,6 +39,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.sql.DataSource;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LoggerContext;
 import org.testng.annotations.Test;
 
 public class ProgressReporterTest {
@@ -200,6 +204,64 @@ public class ProgressReporterTest {
         assertThat(dataSource.progressRows()).isEqualTo(1);
         assertThat(dataSource.auditConsumed()).isEqualTo(1);
         assertThat(dataSource.auditApplied()).isEqualTo(1);
+    }
+
+    @Test(timeOut = 30000)
+    public void finalFlushFailureIsLoggedDuringJvmShutdown() throws Exception {
+        Path output = Files.createTempFile("sink-shutdown-", ".log");
+        Process process = null;
+        try {
+            String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+            String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+            ProcessBuilder builder = new ProcessBuilder(java, "-cp", classpath, ShutdownFlushProbe.class.getName())
+                    .redirectErrorStream(true).redirectOutput(output.toFile());
+            builder.environment().put("LOG_LEVEL", "INFO");
+            process = builder.start();
+
+            assertThat(process.waitFor(20, TimeUnit.SECONDS)).isTrue();
+            assertThat(process.exitValue()).isZero();
+            assertThat(Files.readString(output))
+                    .contains("Final progress flush failed; persistence not confirmed for 3 progress rows and 3 audit events",
+                            "injected shutdown failure")
+                    .doesNotContain("counters were restored for retry");
+        } finally {
+            if (process != null && process.isAlive()) {
+                process.destroyForcibly();
+                process.waitFor(5, TimeUnit.SECONDS);
+            }
+            Files.deleteIfExists(output);
+        }
+    }
+
+    public static final class ShutdownFlushProbe {
+
+        public static void main(String[] args) throws Exception {
+            RecordingDataSource dataSource = new RecordingDataSource();
+            dataSource.failNextExecute(new SQLException("injected shutdown failure"));
+            dataSource.blockNextExecute();
+            ProgressReporter reporter = new ProgressReporter(dataSource.proxy(), "shutdown-probe");
+            record(reporter, 3);
+            LoggerContext context = (LoggerContext) LogManager.getContext(false);
+            Thread releaseWrite = new Thread(() -> {
+                try {
+                    if (dataSource.awaitExecuteStarted()) {
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                        while (!context.isStopped() && System.nanoTime() < deadline) {
+                            Thread.sleep(10);
+                        }
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    dataSource.releaseExecute();
+                }
+            });
+            releaseWrite.setDaemon(true);
+            releaseWrite.start();
+            SinkApplication.registerShutdownHook(List.of(), List.of(), Executors.newSingleThreadScheduledExecutor(),
+                    reporter, new CountDownLatch(1));
+            System.exit(0);
+        }
     }
 
     private static void record(ProgressReporter reporter, long rows) {
