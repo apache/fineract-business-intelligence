@@ -44,7 +44,7 @@ models:
         tests:
           - not_null
           - accepted_values:
-              values: [100, 200, 300, 400, 500, 600, 601, 602, 700]
+              values: [100, 200, 300, 303, 304, 400, 500, 600, 601, 602, 700]
 
 
   - name: stg_m_client
@@ -74,7 +74,7 @@ models:
         tests:
           - not_null
           - accepted_values:
-              values: [100, 200, 300, 400, 600]
+              values: [100, 200, 300, 303, 304, 400, 600, 700, 800]
       - name: age_band
         description: Derived age cohort; replaces the raw date_of_birth field.
         tests:
