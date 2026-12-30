@@ -73,7 +73,7 @@
       "primary_key": "id",
       "python_cursor": null,
       "kafka_partitions": 1,
-      "change_tracking": null,
+      "change_tracking": {"entity": "global"},
       "columns": [
         {"name": "id", "type": "bigint"},
         {"name": "short_name", "type": "text"},
@@ -92,6 +92,7 @@
         {"name": "repayment_period_frequency_enum", "type": "smallint"},
         {"name": "number_of_repayments", "type": "smallint"},
         {"name": "overdue_days_for_npa", "type": "smallint"},
+        {"name": "delinquency_bucket_id", "type": "bigint"},
         {"name": "start_date", "type": "date"},
         {"name": "close_date", "type": "date"},
         {"name": "created_on_utc", "type": "timestamptz", "synthetic": true},

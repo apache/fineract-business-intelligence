@@ -295,7 +295,7 @@ PostgreSQL database: analytics
 │     staging.stg_m_product_loan
 │     staging.stg_m_loan_transaction
 │     staging.stg_m_loan_repayment_schedule
-│     staging.stg_m_delinquency (range, bucket, bucket_mappings, tag_history)
+│     staging.stg_m_delinquency (tag_history, range, bucket of the loan's product)
 │     Role: column normalisation, type casting. NOT a PII-free zone — see §5.
 │
 ├── schema: intermediate  (dbt — ephemeral, no physical tables)

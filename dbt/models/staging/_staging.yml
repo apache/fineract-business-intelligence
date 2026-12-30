@@ -112,8 +112,8 @@ models:
 
   - name: stg_m_delinquency
     description: >
-      Denormalised delinquency events joining tag history with range,
-      bucket mapping, and bucket name.  One row per tag-history event.
+      Denormalised delinquency events joining tag history with range
+      and the delinquency bucket of the loan's product.  One row per tag-history event.
     tests:
       - dbt_utils.unique_combination_of_columns:
           combination_of_columns: [source_id, tenant_id, delinquency_event_id]
@@ -201,3 +201,38 @@ models:
         tests:
           - not_null
 
+unit_tests:
+
+  - name: delinquency_bucket_comes_from_the_product_of_the_loan
+    description: >
+      Range 1 is used by buckets 10 and 20. Loan 11 has a product with bucket 10,
+      loan 12 a product with bucket 20 and loan 13 a product without a bucket.
+    model: stg_m_delinquency
+    given:
+      - input: source('raw', 'raw_m_loan_delinquency_tag_history')
+        rows:
+          - {source_id: s1, tenant_id: t1, id: 501, loan_id: 11, delinquency_range_id: 1, _is_deleted: false}
+          - {source_id: s1, tenant_id: t1, id: 502, loan_id: 12, delinquency_range_id: 1, _is_deleted: false}
+          - {source_id: s1, tenant_id: t1, id: 503, loan_id: 13, delinquency_range_id: 1, _is_deleted: false}
+      - input: source('raw', 'raw_m_delinquency_range')
+        rows:
+          - {source_id: s1, tenant_id: t1, id: 1, min_age_days: 1, max_age_days: 30, _is_deleted: false}
+      - input: source('raw', 'raw_m_loan')
+        rows:
+          - {source_id: s1, tenant_id: t1, id: 11, product_id: 101, _is_deleted: false}
+          - {source_id: s1, tenant_id: t1, id: 12, product_id: 102, _is_deleted: false}
+          - {source_id: s1, tenant_id: t1, id: 13, product_id: 103, _is_deleted: false}
+      - input: source('raw', 'raw_m_product_loan')
+        rows:
+          - {source_id: s1, tenant_id: t1, id: 101, delinquency_bucket_id: 10, _is_deleted: false}
+          - {source_id: s1, tenant_id: t1, id: 102, delinquency_bucket_id: 20, _is_deleted: false}
+          - {source_id: s1, tenant_id: t1, id: 103, delinquency_bucket_id: null, _is_deleted: false}
+      - input: source('raw', 'raw_m_delinquency_bucket')
+        rows:
+          - {source_id: s1, tenant_id: t1, id: 10, name: First, _is_deleted: false}
+          - {source_id: s1, tenant_id: t1, id: 20, name: Second, _is_deleted: false}
+    expect:
+      rows:
+        - {delinquency_event_id: 501, loan_id: 11, bucket_id: 10, bucket_name: First}
+        - {delinquency_event_id: 502, loan_id: 12, bucket_id: 20, bucket_name: Second}
+        - {delinquency_event_id: 503, loan_id: 13, bucket_id: null, bucket_name: null}

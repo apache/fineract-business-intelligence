@@ -102,7 +102,8 @@ SELECT
     repay_every, repayment_period_frequency_enum, number_of_repayments,
     overdue_days_for_npa, start_date, close_date,
     '1970-01-01 00:00:00+00'::timestamptz AS created_on_utc,
-    '1970-01-01 00:00:00+00'::timestamptz AS last_modified_on_utc
+    '1970-01-01 00:00:00+00'::timestamptz AS last_modified_on_utc,
+    delinquency_bucket_id
 FROM public.m_product_loan;
 
 CREATE OR REPLACE VIEW ${SOURCE_DB_SCHEMA}.m_loan AS

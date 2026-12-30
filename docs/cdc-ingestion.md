@@ -207,6 +207,19 @@ Copy `.env.example` to `.env`. Besides the database passwords it now needs `AIRF
 
 **Upgrading an existing environment.** Role creation runs only when the warehouse volume is first created. On an existing warehouse, as the admin role: re-apply `warehouse/schema/platform.sql`, create the engine role with the grants in `docker/postgres-warehouse/initdb/002_create_warehouse_roles.sh`, run `GRANT fbi_control_plane TO analytics_loader`, and run `UPDATE meta.source_registry SET secret_ref = 'env:FBI_SRC_DEMO_PASSWORD' WHERE secret_ref = 'env:FINERACT_CDC_PASSWORD'` (and rename the variable wherever you set it). Then recreate `connect` and `sink` and run one `dbt build --full-refresh` (the client hash key and the mart cursors are new). `SELECT meta.scrub_pii()` (admin only) clears date-of-birth values loaded before PII exclusion was switched on.
 
+**Upgrading for the delinquency bucket of the loan product.** The table contract has a new column, `m_product_loan.delinquency_bucket_id`, and `dbt build` fails until the warehouse has it. On an existing warehouse:
+
+1. Load the contract again and add the column (idempotent):
+   ```powershell
+   @'
+   \set contract `cat /contracts/fineract_tables.json`
+   SELECT meta.load_table_contract(:'contract'::jsonb);
+   SELECT meta.provision_raw_tables();
+   '@ | docker compose exec -T warehouse sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+   ```
+2. Run `bash scripts/bootstrap_source.sh` again to update the source views, then recreate `sink` if you use Kafka.
+3. Run the Python extractor, then `dbt build`. Products loaded by Kafka get their bucket with their next change or with a new initial snapshot. Until then their loans show the bucket `Current`.
+
 **Upgrading for the Pipeline Health dashboard.** `compose.yaml` requires `WAREHOUSE_MONITOR_PASSWORD` for both `warehouse` and `superset` (`WAREHOUSE_MONITOR_USER` defaults to `analytics_monitor`, and `SUPERSET_WAREHOUSE_MONITOR_URI` is derived automatically from `WAREHOUSE_MONITOR_USER`, `WAREHOUSE_MONITOR_PASSWORD`, and `WAREHOUSE_DB_NAME`). Because init scripts do not re-run on an existing warehouse volume, substitute your values for `WAREHOUSE_ADMIN_USER` (default `analytics_admin`), `WAREHOUSE_DB_NAME` (default `analytics`), and `WAREHOUSE_MONITOR_USER` (default `analytics_monitor`) if customized:
 
 1. Generate a hex password (avoids SQL quotes and URI-reserved characters) and add it to `.env`:
