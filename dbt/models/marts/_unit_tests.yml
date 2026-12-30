@@ -35,7 +35,7 @@ unit_tests:
           - {source_id: a, tenant_id: t, client_id: 2, client_hash: c2, office_id: 1}
       - input: ref('stg_m_loan')
         rows:
-          - {source_id: a, tenant_id: t, loan_id: 1, client_id: 1, product_id: 1, currency_code: USD}
+          - {source_id: a, tenant_id: t, loan_id: 1, client_id: 1, product_id: 1, currency_code: USD, disbursedon_date: 2025-12-01}
           - {source_id: a, tenant_id: t, loan_id: 2, client_id: 1, product_id: 1, currency_code: USD}
           - {source_id: a, tenant_id: t, loan_id: 3, client_id: 1, product_id: 1, currency_code: INR}
           - {source_id: a, tenant_id: t, loan_id: 4, client_id: 1, product_id: 2, currency_code: USD}
@@ -70,3 +70,39 @@ unit_tests:
         - {reporting_date: 2026-01-02, product_id: 2, currency_code: USD, client_hash: c1, actual_collected_amount: 0, contractually_due_amount: 0, recovery_repayment_amount: "7.000000", recovery_loan_count: 1}
         - {reporting_date: 2026-01-02, product_id: 1, currency_code: USD, client_hash: c2, actual_collected_amount: 0, contractually_due_amount: 0, recovery_repayment_amount: "9.000000", recovery_loan_count: 1}
         - {reporting_date: 2026-01-03, product_id: 1, currency_code: USD, client_hash: c1, actual_collected_amount: 0, contractually_due_amount: 500, recovery_repayment_amount: "30.000000", recovery_loan_count: 1}
+
+  - name: test_due_amounts_skip_loans_never_disbursed
+    description: Installments of loans that were never disbursed are not due.
+    model: mart_repayment_behavior
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('int_change_window')
+        rows: []
+      - input: ref('fact_loan_snapshot')
+        rows: []
+      - input: ref('stg_m_client')
+        rows:
+          - {source_id: a, tenant_id: t, client_id: 1, client_hash: c1, office_id: 1}
+      - input: ref('stg_m_loan')
+        rows:
+          - {source_id: a, tenant_id: t, loan_id: 1, client_id: 1, product_id: 1, currency_code: USD, loan_status_id: 300, disbursedon_date: 2025-12-01}
+          - {source_id: a, tenant_id: t, loan_id: 2, client_id: 1, product_id: 1, currency_code: USD, loan_status_id: 200}
+          - {source_id: a, tenant_id: t, loan_id: 3, client_id: 1, product_id: 1, currency_code: USD, loan_status_id: 500}
+      - input: ref('stg_m_loan_transaction')
+        rows: []
+      - input: ref('stg_m_loan_repayment_schedule')
+        rows:
+          - {source_id: a, tenant_id: t, loan_id: 1, duedate: 2026-01-01, principal_amount: 100, interest_amount: 10}
+          - {source_id: a, tenant_id: t, loan_id: 2, duedate: 2026-01-01, principal_amount: 200, interest_amount: 20}
+          - {source_id: a, tenant_id: t, loan_id: 3, duedate: 2026-01-02, principal_amount: 300, interest_amount: 30}
+      - input: ref('dim_office')
+        rows:
+          - {source_id: a, tenant_id: t, office_id: 1, office_name: Head Office}
+      - input: ref('dim_product')
+        rows:
+          - {source_id: a, tenant_id: t, product_id: 1, product_name: P1}
+    expect:
+      rows:
+        - {reporting_date: 2026-01-01, client_hash: c1, contractually_due_amount: 110, total_installments_due: 1}

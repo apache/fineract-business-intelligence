@@ -48,6 +48,7 @@ with expected as (
             l.source_id = p.source_id
             and l.tenant_id = p.tenant_id
             and l.product_id = p.product_id
+    where l.disbursedon_date is not null
     group by 1, 2, 3, 4, 5, 6, 7
 ),
 
