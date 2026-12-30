@@ -34,6 +34,7 @@ with loan_dimensions as (
         l.product_id,
         l.currency_code,
         l.client_id,
+        l.disbursedon_date,
         c.client_hash,
         c.office_id
     from {{ ref('stg_m_loan') }} as l
@@ -181,6 +182,7 @@ due_amounts as (
             and ld.office_id is not distinct from w.office_id
             and ld.product_id is not distinct from w.product_id
             and s.duedate >= w.recompute_from
+    where ld.disbursedon_date is not null
     group by 1, 2, 3, 4, 5, 6, 7
 ),
 
