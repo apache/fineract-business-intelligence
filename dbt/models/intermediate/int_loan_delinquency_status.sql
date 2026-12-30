@@ -74,8 +74,13 @@ scoped_transactions as (
         t.transaction_date,
         t.outstanding_loan_balance_derived,
         sum(
-            t.principal_portion_derived + t.interest_portion_derived
-            + t.fee_charges_portion_derived + t.penalty_charges_portion_derived
+            case
+                when t.transaction_type_enum in (2, 4, 5, 6, 9, 17, 21, 22, 23, 24, 26, 28, 31)
+                    then
+                        t.principal_portion_derived + t.interest_portion_derived
+                        + t.fee_charges_portion_derived + t.penalty_charges_portion_derived
+                else 0
+            end
         ) over (
             partition by t.source_id, t.tenant_id, t.loan_id
             order by t.transaction_date, t.loan_transaction_id
