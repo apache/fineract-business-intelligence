@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 from typing import Any, Protocol
 
-PORTFOLIO_AMOUNT_FORMAT = ",.15~g"
+CURRENCY_AMOUNT_FORMAT = ",.15~g"
 
 
 class _ChartLike(Protocol):
@@ -43,11 +43,13 @@ def sql_filter(sql_expression: str) -> dict:
     }
 
 
-def portfolio_currency_filter(dataset_id: int, chart_ids: list[int]) -> dict:
+def dashboard_currency_filter(
+    dataset_id: int, chart_ids: list[int], *, dashboard_slug: str, dashboard_name: str,
+) -> dict:
     return {
-        "id": "NATIVE_FILTER-portfolio-health-currency",
+        "id": f"NATIVE_FILTER-{dashboard_slug}-currency",
         "name": "Currency",
-        "description": "Amounts and ratios in Portfolio Health use the selected currency.",
+        "description": f"Amounts and ratios in {dashboard_name} use the selected currency.",
         "filterType": "filter_select",
         "type": "NATIVE_FILTER",
         "targets": [{"datasetId": dataset_id, "column": {"name": "currency_code"}}],
@@ -66,7 +68,7 @@ def portfolio_currency_filter(dataset_id: int, chart_ids: list[int]) -> dict:
     }
 
 
-def portfolio_amount_metric(label: str, expression: str) -> dict:
+def currency_amount_metric(label: str, expression: str) -> dict:
     precision = (
         "CASE WHEN COUNT(currency_decimal_places) = COUNT(*) "
         "AND MIN(currency_decimal_places) = MAX(currency_decimal_places) "
@@ -132,6 +134,7 @@ DELINQUENCY_COLUMNS: list[dict] = [
     {"name": "product_id",                "type": "BIGINT"},
     {"name": "product_name",              "type": "TEXT"},
     {"name": "currency_code",             "type": "TEXT"},
+    {"name": "currency_decimal_places",   "type": "INTEGER"},
     {"name": "bucket_key",                "type": "BIGINT"},
     {"name": "bucket_name",               "type": "TEXT"},
     {"name": "standard_par_band",         "type": "TEXT"},

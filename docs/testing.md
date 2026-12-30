@@ -153,6 +153,16 @@ They do not modify existing mart data. To run only these regressions:
 pytest tests/integration/test_delinquency_latest_snapshot.py -v
 ```
 
+`tests/integration/test_delinquency_currency.py` uses the same reader connection
+and temporary rows to check the precision join across sources, tenants, products
+and currencies, branch-scoped currency options, aggregate rounding and unknown or
+conflicting precision. It also retains the latest zero-PAR balance. No existing
+mart rows are changed.
+
+```bash
+pytest tests/integration/test_delinquency_currency.py -v
+```
+
 `tests/integration/test_repayment_latest_date.py` verifies that the latest
 Repayment dataset selects the newest date with a repayment or a due installment,
 so a day with only recoveries does not empty the dashboard cards.

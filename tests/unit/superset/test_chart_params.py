@@ -15,9 +15,13 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 SUPERSET_DIR = Path(__file__).resolve().parent.parent.parent.parent / "docker" / "superset"
 BOOTSTRAP_SOURCE = (SUPERSET_DIR / "bootstrap_superset_assets.py").read_text(encoding="utf-8")
@@ -105,3 +109,69 @@ def test_borrower_datasets_do_not_expose_client_id():
 
         assert "client_id" not in sql
         assert "select *" not in sql.lower()
+
+
+@pytest.fixture
+def bootstrapped_dashboards():
+    import asset_specs
+
+    datasets = []
+    dashboards = []
+    charts = []
+
+    def dataset(*args):
+        result = SimpleNamespace(id=len(datasets) + 1, name=args[1])
+        datasets.append(result)
+        return result
+
+    def chart(name, viz, datasource, params, owner):
+        result = SimpleNamespace(id=len(charts) + 1, name=name, datasource=datasource, params=params)
+        charts.append(result)
+        return result
+
+    def dashboard(filename, owner, dashboard_charts, layout, **kwargs):
+        dashboards.append(SimpleNamespace(filename=filename, charts=dashboard_charts, **kwargs))
+
+    namespace = {
+        **vars(asset_specs),
+        "ensure_dataset": dataset,
+        "ensure_chart": chart,
+        "ensure_dashboard": dashboard,
+        "DATASET_DIR": SUPERSET_DIR.parent.parent / "superset" / "datasets",
+    }
+    functions = [
+        node for node in ast.parse(BOOTSTRAP_SOURCE).body
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {"create_delinquency_assets", "create_portfolio_assets"}
+    ]
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(SUPERSET_DIR), "exec"), namespace)
+    namespace["create_delinquency_assets"](None, None)
+    namespace["create_portfolio_assets"](None, None)
+    return dashboards
+
+
+def test_currency_filter_covers_all_charts_on_each_dashboard(bootstrapped_dashboards):
+    ids = set()
+    for dashboard in bootstrapped_dashboards:
+        currency = dashboard.native_filter
+        assert currency["id"] not in ids
+        ids.add(currency["id"])
+        assert set(currency["chartsInScope"]) == {chart.id for chart in dashboard.charts}
+        assert {chart.datasource.name.endswith("all_dates") for chart in dashboard.charts} == {True, False}
+        assert currency["requiredFirst"] is True
+        assert currency["controlValues"]["multiSelect"] is False
+
+
+def test_delinquency_amounts_have_currency_neutral_formats_and_precision(bootstrapped_dashboards):
+    dashboard = next(item for item in bootstrapped_dashboards if item.filename == "delinquency_par_dashboard.json")
+    for chart in dashboard.charts:
+        assert "$" not in str(chart.params)
+        for metric in chart.params.get("metrics", []):
+            if metric["label"] in {"NPA Amount", "PAR 30 Amt", "PAR 60 Amt", "PAR 90 Amt", "Outstanding Principal"}:
+                assert "currency_decimal_places" in metric["sqlExpression"]
+                assert "COALESCE(ROUND(" in metric["sqlExpression"]
+    npa = next(chart for chart in dashboard.charts if chart.name == "NPA Exposure KPI")
+    assert npa.params["y_axis_format"] == ",.15~g"
+    table = next(chart for chart in dashboard.charts if chart.name == "PAR Summary Table")
+    assert "currency_code" in table.params["groupby"]
+    assert table.params["column_config"]["Outstanding Principal"]["d3NumberFormat"] == ",.15~g"

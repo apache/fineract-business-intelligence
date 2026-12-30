@@ -20,20 +20,20 @@ import os
 from pathlib import Path
 
 from asset_specs import (
+    CURRENCY_AMOUNT_FORMAT,
     DELINQUENCY_COLUMNS,
     DELINQUENCY_METRICS,
     PIPELINE_DEAD_LETTERED_COLUMNS,
     PIPELINE_FRESHNESS_COLUMNS,
     PIPELINE_OWNERSHIP_COLUMNS,
     PIPELINE_ROWS_APPLIED_COLUMNS,
-    PORTFOLIO_AMOUNT_FORMAT,
     PORTFOLIO_BORROWER_COLUMNS,
     PORTFOLIO_COLUMNS,
     REPAYMENT_COLUMNS,
     adhoc_metric,
     build_layout,
-    portfolio_amount_metric,
-    portfolio_currency_filter,
+    currency_amount_metric,
+    dashboard_currency_filter,
     sql_filter,
 )
 from sqlalchemy import text
@@ -320,10 +320,11 @@ def create_delinquency_assets(owner, database: Database) -> None:
             "subheader": "% of portfolio overdue > 90 days",
         }, owner),
         ensure_chart("NPA Exposure KPI", "big_number_total", lat_ds, {
-            "metric": adhoc_metric("NPA Amount ($)", "SUM(npa_amount)"),
-            "metrics": [adhoc_metric("NPA Amount ($)", "SUM(npa_amount)")],
+            "metric": currency_amount_metric("NPA Amount", "SUM(npa_amount)"),
+            "metrics": [currency_amount_metric("NPA Amount", "SUM(npa_amount)")],
             "adhoc_filters": [ap],
-            "number_format": "$,.0f",
+            "number_format": CURRENCY_AMOUNT_FORMAT,
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "subheader": "Outstanding principal in non-performing loans",
         }, owner),
         ensure_chart("PAR Trend Line", "line", all_ds, {
@@ -346,13 +347,13 @@ def create_delinquency_assets(owner, database: Database) -> None:
             "granularity_sqla": "snapshot_date",
             "time_grain_sqla": "P1D",
             "metrics": [
-                adhoc_metric("PAR 30 Amt", "SUM(par_30_amount)"),
-                adhoc_metric("PAR 60 Amt", "SUM(par_60_amount)"),
-                adhoc_metric("PAR 90 Amt", "SUM(par_90_amount)"),
+                currency_amount_metric("PAR 30 Amt", "SUM(par_30_amount)"),
+                currency_amount_metric("PAR 60 Amt", "SUM(par_60_amount)"),
+                currency_amount_metric("PAR 90 Amt", "SUM(par_90_amount)"),
             ],
             "adhoc_filters": [ap],
             "row_limit": 5000,
-            "y_axis_format": "$,.0f",
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "stacked_style": "stack",
             "x_axis_format": "%b %Y",
             "zoomable": False,
@@ -360,9 +361,9 @@ def create_delinquency_assets(owner, database: Database) -> None:
         }, owner),
         ensure_chart("Outstanding Principal by Delinquency Band", "dist_bar", lat_ds, {
             "groupby": ["standard_par_band"],
-            "metrics": [adhoc_metric("Outstanding Principal", "SUM(bucket_outstanding_amount)")],
+            "metrics": [currency_amount_metric("Outstanding Principal", "SUM(bucket_outstanding_amount)")],
             "adhoc_filters": [np],
-            "y_axis_format": "$,.0f",
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "bar_stacked": False,
             "show_bar_value": True,
             "rich_tooltip": True,
@@ -411,9 +412,9 @@ def create_delinquency_assets(owner, database: Database) -> None:
             "left_margin": 80,
         }, owner),
         ensure_chart("PAR Summary Table", "table", lat_ds, {
-            "groupby": ["office_name", "product_name"],
+            "groupby": ["office_name", "product_name", "currency_code"],
             "metrics": [
-                adhoc_metric("Outstanding Principal ($)", "SUM(total_portfolio_amount)"),
+                currency_amount_metric("Outstanding Principal", "SUM(total_portfolio_amount)"),
                 adhoc_metric("PAR 30 %",    "(SUM(par_30_amount)*100)/NULLIF(SUM(total_portfolio_amount),0)"),
                 adhoc_metric("PAR 60 %",    "(SUM(par_60_amount)*100)/NULLIF(SUM(total_portfolio_amount),0)"),
                 adhoc_metric("PAR 90 %",    "(SUM(par_90_amount)*100)/NULLIF(SUM(total_portfolio_amount),0)"),
@@ -421,6 +422,11 @@ def create_delinquency_assets(owner, database: Database) -> None:
                 adhoc_metric("NPA Ratio %",  "(SUM(npa_amount)*100)/NULLIF(SUM(total_portfolio_amount),0)"),
             ],
             "adhoc_filters": [ap],
+            "column_config": {
+                "Outstanding Principal": {
+                    "d3NumberFormat": CURRENCY_AMOUNT_FORMAT, "d3SmallNumberFormat": CURRENCY_AMOUNT_FORMAT,
+                },
+            },
             "table_timestamp_format": "%Y-%m-%d",
         }, owner),
     ]
@@ -436,7 +442,10 @@ def create_delinquency_assets(owner, database: Database) -> None:
          "default_width": 6, "default_height": 42},
         {"id": "ROW-TABLE",  "charts": ["PAR Summary Table"],
          "default_width": 12, "default_height": 36},
-    ])
+    ], native_filter=dashboard_currency_filter(
+        lat_ds.id, [chart.id for chart in charts],
+        dashboard_slug="delinquency-par", dashboard_name="Delinquency and PAR",
+    ))
     print("[assets] Delinquency & PAR dashboard created.")
 
 
@@ -463,19 +472,19 @@ def create_portfolio_assets(owner, database: Database) -> None:
     )
 
     npa_ratio_expr = "(SUM(npa_outstanding_amount)*100)/NULLIF(SUM(gross_loan_portfolio),0)"
-    gross_portfolio = portfolio_amount_metric("GLP", "SUM(gross_loan_portfolio)")
-    average_loan_size = portfolio_amount_metric(
+    gross_portfolio = currency_amount_metric("GLP", "SUM(gross_loan_portfolio)")
+    average_loan_size = currency_amount_metric(
         "Avg Loan Size", "SUM(gross_loan_portfolio)/NULLIF(SUM(active_loan_count),0)"
     )
-    performing = portfolio_amount_metric("Performing", "SUM(performing_outstanding_amount)")
-    at_risk = portfolio_amount_metric("At Risk", "SUM(par_outstanding_amount)")
-    nonperforming = portfolio_amount_metric("NPA", "SUM(npa_outstanding_amount)")
+    performing = currency_amount_metric("Performing", "SUM(performing_outstanding_amount)")
+    at_risk = currency_amount_metric("At Risk", "SUM(par_outstanding_amount)")
+    nonperforming = currency_amount_metric("NPA", "SUM(npa_outstanding_amount)")
 
     charts = [
         ensure_chart("Gross Loan Portfolio", "big_number_total", lat_ds, {
             "metric": gross_portfolio,
             "metrics": [gross_portfolio],
-            "y_axis_format": PORTFOLIO_AMOUNT_FORMAT,
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "subheader": "No currency rounding when decimal precision is unknown.",
         }, owner),
         ensure_chart("Active Loans", "big_number_total", lat_ds, {
@@ -499,7 +508,7 @@ def create_portfolio_assets(owner, database: Database) -> None:
         ensure_chart("Average Loan Size", "big_number_total", lat_ds, {
             "metric": average_loan_size,
             "metrics": [average_loan_size],
-            "y_axis_format": PORTFOLIO_AMOUNT_FORMAT,
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "subheader": "Average outstanding principal per active loan",
         }, owner),
         ensure_chart("Portfolio Composition Trend", "area", all_ds, {
@@ -507,7 +516,7 @@ def create_portfolio_assets(owner, database: Database) -> None:
             "time_grain_sqla": "P1D",
             "metrics": [performing, at_risk, nonperforming],
             "row_limit": 5000,
-            "y_axis_format": PORTFOLIO_AMOUNT_FORMAT,
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "x_axis_format": "%b %Y",
             "stacked_style": "stack",
             "zoomable": False,
@@ -518,7 +527,7 @@ def create_portfolio_assets(owner, database: Database) -> None:
             "time_grain_sqla": "P1D",
             "metrics": [gross_portfolio, performing, at_risk],
             "row_limit": 5000,
-            "y_axis_format": PORTFOLIO_AMOUNT_FORMAT,
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "x_axis_format": "%b %Y",
             "zoomable": False,
             "show_brush": "no",
@@ -542,11 +551,11 @@ def create_portfolio_assets(owner, database: Database) -> None:
             "granularity_sqla": "snapshot_date",
             "time_grain_sqla": "P1D",
             "metrics": [
-                portfolio_amount_metric("Disbursed", "SUM(disbursed_amount_on_date)"),
-                portfolio_amount_metric("Collected", "SUM(collected_amount_on_date)"),
+                currency_amount_metric("Disbursed", "SUM(disbursed_amount_on_date)"),
+                currency_amount_metric("Collected", "SUM(collected_amount_on_date)"),
             ],
             "row_limit": 5000,
-            "y_axis_format": PORTFOLIO_AMOUNT_FORMAT,
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "x_axis_format": "%b %Y",
             "zoomable": False,
             "show_brush": "no",
@@ -556,10 +565,10 @@ def create_portfolio_assets(owner, database: Database) -> None:
             "granularity_sqla": "snapshot_date",
             "time_grain_sqla": "P1D",
             "metrics": [
-                portfolio_amount_metric("Net Flow", "SUM(disbursed_amount_on_date) - SUM(collected_amount_on_date)"),
+                currency_amount_metric("Net Flow", "SUM(disbursed_amount_on_date) - SUM(collected_amount_on_date)"),
             ],
             "row_limit": 5000,
-            "y_axis_format": PORTFOLIO_AMOUNT_FORMAT,
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "x_axis_format": "%b %Y",
             "show_brush": False,
             "bottom_margin": 60,
@@ -567,14 +576,14 @@ def create_portfolio_assets(owner, database: Database) -> None:
         ensure_chart("Portfolio by Branch", "dist_bar", lat_ds, {
             "groupby": ["office_name"],
             "metrics": [gross_portfolio, at_risk, nonperforming],
-            "y_axis_format": PORTFOLIO_AMOUNT_FORMAT,
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "bottom_margin": 100,
             "left_margin": 80,
         }, owner),
         ensure_chart("Portfolio by Product", "dist_bar", lat_ds, {
             "groupby": ["product_name"],
             "metrics": [gross_portfolio, at_risk, nonperforming],
-            "y_axis_format": PORTFOLIO_AMOUNT_FORMAT,
+            "y_axis_format": CURRENCY_AMOUNT_FORMAT,
             "bottom_margin": 150,
             "left_margin": 80,
         }, owner),
@@ -582,12 +591,12 @@ def create_portfolio_assets(owner, database: Database) -> None:
             "groupby": ["office_name"],
             "metric": gross_portfolio,
             "metrics": [gross_portfolio],
-            "number_format": PORTFOLIO_AMOUNT_FORMAT,
+            "number_format": CURRENCY_AMOUNT_FORMAT,
         }, owner),
         ensure_chart("Portfolio Health Summary Table", "table", lat_ds, {
             "groupby": ["office_name", "product_name"],
             "metrics": [
-                portfolio_amount_metric("Outstanding Principal", "SUM(gross_loan_portfolio)"),
+                currency_amount_metric("Outstanding Principal", "SUM(gross_loan_portfolio)"),
                 adhoc_metric("Active Loans (#)",          "SUM(active_loan_count)"),
                 adhoc_metric("Active Borrowers (#)",      "SUM(active_borrower_count)"),
                 average_loan_size,
@@ -598,7 +607,7 @@ def create_portfolio_assets(owner, database: Database) -> None:
                 ),
             ],
             "column_config": {
-                label: {"d3NumberFormat": PORTFOLIO_AMOUNT_FORMAT, "d3SmallNumberFormat": PORTFOLIO_AMOUNT_FORMAT}
+                label: {"d3NumberFormat": CURRENCY_AMOUNT_FORMAT, "d3SmallNumberFormat": CURRENCY_AMOUNT_FORMAT}
                 for label in ("Outstanding Principal", "Avg Loan Size")
             },
             "table_timestamp_format": "%Y-%m-%d",
@@ -622,7 +631,10 @@ def create_portfolio_assets(owner, database: Database) -> None:
          "default_width": 6, "default_height": 42},
         {"id": "ROW-PH-TABLE",     "charts": ["Portfolio Health Summary Table"],
          "default_width": 12, "default_height": 40},
-    ], native_filter=portfolio_currency_filter(lat_ds.id, [chart.id for chart in charts]))
+    ], native_filter=dashboard_currency_filter(
+        lat_ds.id, [chart.id for chart in charts],
+        dashboard_slug="portfolio-health", dashboard_name="Portfolio Health",
+    ))
     print("[assets] Portfolio Health dashboard created.")
 
 
