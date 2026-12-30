@@ -48,6 +48,8 @@ unit_tests:
         rows: []
       - input: ref('stg_m_delinquency')
         rows: []
+      - input: ref('stg_m_product_loan')
+        rows: []
     expect:
       rows:
         - {loan_id: 1, snapshot_date: 2025-03-01}
@@ -79,6 +81,8 @@ unit_tests:
         rows: []
       - input: ref('stg_m_delinquency')
         rows: []
+      - input: ref('stg_m_product_loan')
+        rows: []
       - input: ref('stg_m_loan_repayment_schedule')
         rows:
           - {source_id: s1, tenant_id: t1, loan_id: 1, duedate: 2024-01-02, obligations_met_on_date: 2024-01-02}
@@ -96,3 +100,53 @@ unit_tests:
         - {snapshot_date: 2024-01-08, standard_par_band: Performing}
         - {snapshot_date: 2024-01-09, standard_par_band: Watch-list}
         - {snapshot_date: 2024-01-10, standard_par_band: Watch-list}
+
+  - name: past_npa_days_follow_the_days_late
+    description: >
+      Product 1 allows 90 days late, product 2 has no NPA limit. Loans 1 and 2
+      are marked NPA today and miss their installments from 2025-01-10 on.
+      Today keeps the flag from Fineract: loan 3 is marked but not late, loan 4
+      is late but not marked.
+    model: int_loan_delinquency_status
+    given:
+      - input: ref('int_snapshot_scope')
+        rows:
+          - {source_id: s1, tenant_id: t1, loan_id: 1, from_date: 2025-04-10}
+          - {source_id: s1, tenant_id: t1, loan_id: 2, from_date: 2025-04-10}
+          - {source_id: s1, tenant_id: t1, loan_id: 3, from_date: yesterday}
+          - {source_id: s1, tenant_id: t1, loan_id: 4, from_date: yesterday}
+      - input: ref('stg_m_loan')
+        rows:
+          - {source_id: s1, tenant_id: t1, loan_id: 1, client_id: 1, product_id: 1, is_npa: true, loan_status_id: 600, disbursedon_date: 2025-01-01, maturedon_date: 2025-04-11}
+          - {source_id: s1, tenant_id: t1, loan_id: 2, client_id: 1, product_id: 2, is_npa: true, loan_status_id: 600, disbursedon_date: 2025-01-01, maturedon_date: 2025-04-11}
+          - {source_id: s1, tenant_id: t1, loan_id: 3, client_id: 1, product_id: 1, is_npa: true, loan_status_id: 300, disbursedon_date: 2025-01-01}
+          - {source_id: s1, tenant_id: t1, loan_id: 4, client_id: 1, product_id: 1, is_npa: false, loan_status_id: 300, disbursedon_date: 2025-01-01}
+      - input: ref('stg_m_client')
+        rows:
+          - {source_id: s1, tenant_id: t1, client_id: 1, office_id: 1}
+      - input: ref('stg_m_loan_transaction')
+        rows: []
+      - input: ref('stg_m_loan_repayment_schedule')
+        rows:
+          - {source_id: s1, tenant_id: t1, loan_id: 1, duedate: 2025-01-10}
+          - {source_id: s1, tenant_id: t1, loan_id: 1, duedate: 2025-02-10}
+          - {source_id: s1, tenant_id: t1, loan_id: 2, duedate: 2025-01-10}
+          - {source_id: s1, tenant_id: t1, loan_id: 2, duedate: 2025-02-10}
+          - {source_id: s1, tenant_id: t1, loan_id: 4, duedate: 2025-01-10}
+          - {source_id: s1, tenant_id: t1, loan_id: 4, duedate: 2025-02-10}
+      - input: ref('stg_m_delinquency')
+        rows: []
+      - input: ref('stg_m_product_loan')
+        rows:
+          - {source_id: s1, tenant_id: t1, product_id: 1, overdue_days_for_npa: 90}
+          - {source_id: s1, tenant_id: t1, product_id: 2}
+    expect:
+      rows:
+        - {loan_id: 1, snapshot_date: 2025-04-10, is_npa: false}
+        - {loan_id: 1, snapshot_date: 2025-04-11, is_npa: true}
+        - {loan_id: 2, snapshot_date: 2025-04-10, is_npa: false}
+        - {loan_id: 2, snapshot_date: 2025-04-11, is_npa: false}
+        - {loan_id: 3, snapshot_date: yesterday, is_npa: false}
+        - {loan_id: 3, snapshot_date: today, is_npa: true}
+        - {loan_id: 4, snapshot_date: yesterday, is_npa: true}
+        - {loan_id: 4, snapshot_date: today, is_npa: false}

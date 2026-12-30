@@ -119,7 +119,9 @@ models:
       from its disbursement until it is paid off or written off, also after
       its last due date.  Maintained
       change-driven: only loans in int_snapshot_scope are recomputed, from
-      their earliest affected date (backdated changes of any age).
+      their earliest affected date (backdated changes of any age).  is_npa is
+      Fineract's flag on the current day.  On past days it is true when the
+      loan was more days late than its product's overdue_days_for_npa.
     columns:
       - name: snapshot_key
         description: MD5 surrogate key over (source_id, tenant_id, loan_id, snapshot_date).
