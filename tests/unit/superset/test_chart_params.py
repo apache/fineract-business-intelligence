@@ -142,11 +142,12 @@ def bootstrapped_dashboards():
     functions = [
         node for node in ast.parse(BOOTSTRAP_SOURCE).body
         if isinstance(node, ast.FunctionDef)
-        and node.name in {"create_delinquency_assets", "create_portfolio_assets"}
+        and node.name in {"create_delinquency_assets", "create_portfolio_assets", "create_repayment_assets"}
     ]
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(SUPERSET_DIR), "exec"), namespace)
     namespace["create_delinquency_assets"](None, None)
     namespace["create_portfolio_assets"](None, None)
+    namespace["create_repayment_assets"](None, None)
     return dashboards
 
 
