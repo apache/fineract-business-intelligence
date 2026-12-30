@@ -36,6 +36,7 @@ import org.apache.fineract.bi.ingestion.contract.ContractLoader;
 import org.apache.fineract.bi.ingestion.contract.ContractVerifier;
 import org.apache.fineract.bi.ingestion.routing.OwnershipCache;
 import org.apache.fineract.bi.ingestion.sink.WarehouseWriter;
+import org.apache.logging.log4j.LogManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -47,22 +48,26 @@ public final class SinkApplication {
     }
 
     public static void main(String[] args) throws Exception {
-        String command = args.length > 0 ? args[0] : "run";
-        Contract contract = ContractLoader.fromEnvironment();
-        Env env = Env.system();
-        switch (command) {
-            case "provision-topics" -> TopicProvisioner.provision(contract, env);
-            case "run" -> run(contract, SinkConfig.from(env, System.getenv()));
-            case "dlt-list" -> DeadLetterListCommand.run(
-                SinkConfig.from(env, System.getenv()), contract,
-                args.length > 1 ? Arrays.copyOfRange(args, 1, args.length) : new String[0]);
-            case "dlt-replay" -> DeadLetterReplayCommand.run(
-                SinkConfig.from(env, System.getenv()), contract,
-                args.length > 1 ? Arrays.copyOfRange(args, 1, args.length) : new String[0]);
-            default -> {
-                System.err.println("Usage: SinkApplication [run|provision-topics|dlt-list|dlt-replay]");
-                System.exit(2);
+        try {
+            String command = args.length > 0 ? args[0] : "run";
+            Contract contract = ContractLoader.fromEnvironment();
+            Env env = Env.system();
+            switch (command) {
+                case "provision-topics" -> TopicProvisioner.provision(contract, env);
+                case "run" -> run(contract, SinkConfig.from(env, System.getenv()));
+                case "dlt-list" -> DeadLetterListCommand.run(
+                    SinkConfig.from(env, System.getenv()), contract,
+                    args.length > 1 ? Arrays.copyOfRange(args, 1, args.length) : new String[0]);
+                case "dlt-replay" -> DeadLetterReplayCommand.run(
+                    SinkConfig.from(env, System.getenv()), contract,
+                    args.length > 1 ? Arrays.copyOfRange(args, 1, args.length) : new String[0]);
+                default -> {
+                    System.err.println("Usage: SinkApplication [run|provision-topics|dlt-list|dlt-replay]");
+                    System.exit(2);
+                }
             }
+        } finally {
+            LogManager.shutdown();
         }
     }
 
@@ -123,7 +128,26 @@ public final class SinkApplication {
                     config.maxBatchEvents(), config.maxBatchWaitMs());
 
             CountDownLatch stopped = new CountDownLatch(1);
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            registerShutdownHook(workers, threads, timers, progress, stopped);
+
+            while (stopped.getCount() > 0) {
+                if (workers.stream().anyMatch(w -> !w.isAlive())) {
+                    LOG.error("A sink worker died; exiting for restart");
+                    workers.forEach(SinkWorker::shutdown);
+                    System.exit(1);
+                }
+                stopped.await(5, TimeUnit.SECONDS);
+            }
+            timers.shutdownNow();
+        } finally {
+            metrics.close();
+        }
+    }
+
+    static void registerShutdownHook(List<SinkWorker> workers, List<Thread> threads,
+            ScheduledExecutorService timers, ProgressReporter progress, CountDownLatch stopped) {
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            try {
                 LOG.info("Shutting down sink");
                 workers.forEach(SinkWorker::shutdown);
                 for (Thread t : threads) {
@@ -133,22 +157,15 @@ public final class SinkApplication {
                         Thread.currentThread().interrupt();
                     }
                 }
-                progress.flush();
-                stopped.countDown();
-            }, "sink-shutdown"));
-
-            while (stopped.getCount() > 0) {
-                if (workers.stream().anyMatch(w -> !w.isAlive())) {
-                    LOG.error("A sink worker died; exiting for restart");
-                    workers.forEach(SinkWorker::shutdown);
-                    progress.flush();
-                    System.exit(1);
+                timers.shutdown();
+                progress.flushAtShutdown();
+            } finally {
+                try {
+                    LogManager.shutdown();
+                } finally {
+                    stopped.countDown();
                 }
-                stopped.await(5, TimeUnit.SECONDS);
             }
-            timers.shutdownNow();
-        } finally {
-            metrics.close();
-        }
+        }, "sink-shutdown"));
     }
 }
