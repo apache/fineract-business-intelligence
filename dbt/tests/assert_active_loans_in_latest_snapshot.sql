@@ -42,6 +42,6 @@ left join {{ ref('fact_loan_snapshot') }} f
         and l.loan_id = f.loan_id
         and ls.snapshot_date = f.snapshot_date
 where
-    l.loan_status_id = 300
+    l.loan_status_id in (300, 303, 304)
     and l.disbursedon_date < ls.snapshot_date
     and f.loan_id is null
