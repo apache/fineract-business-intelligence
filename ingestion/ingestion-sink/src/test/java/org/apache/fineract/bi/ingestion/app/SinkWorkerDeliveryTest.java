@@ -360,6 +360,27 @@ public class SinkWorkerDeliveryTest {
         w.enqueue(record(P0, 0, "bank-a", 1));
         w.processWithRetry(consumer);
         assertThat(w.isAlive()).isFalse();
+        assertThat(w.isShutdownRequested()).isFalse();
+        assertThat(SinkApplication.hasUnexpectedWorkerExit(List.of(w))).isTrue();
+    }
+
+    @Test
+    public void aRequestedWorkerShutdownDoesNotTriggerRestartDuringFinalFlush() throws Exception {
+        SinkConfig config = SinkConfig.from(Env.of(Map.of()), Map.of());
+        SinkWorker w = new SinkWorker(0, config, () -> null,
+                new View(snapshot("STEADY", "KAFKA")), new DebeziumEnvelopeParser(contract), writer, letters,
+                metrics, new ProgressReporter(null, "test"), p -> consumer);
+        assertThat(SinkApplication.hasUnexpectedWorkerExit(List.of(w))).isFalse();
+
+        w.shutdown();
+        Thread t = new Thread(w);
+        t.start();
+        t.join(5_000);
+
+        assertThat(t.isAlive()).isFalse();
+        assertThat(w.isAlive()).isFalse();
+        assertThat(w.isShutdownRequested()).isTrue();
+        assertThat(SinkApplication.hasUnexpectedWorkerExit(List.of(w))).isFalse();
     }
 
     @Test

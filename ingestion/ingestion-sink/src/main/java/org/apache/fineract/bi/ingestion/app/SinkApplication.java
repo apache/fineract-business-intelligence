@@ -131,7 +131,7 @@ public final class SinkApplication {
             registerShutdownHook(workers, threads, timers, progress, stopped);
 
             while (stopped.getCount() > 0) {
-                if (workers.stream().anyMatch(w -> !w.isAlive())) {
+                if (hasUnexpectedWorkerExit(workers)) {
                     LOG.error("A sink worker died; exiting for restart");
                     workers.forEach(SinkWorker::shutdown);
                     System.exit(1);
@@ -142,6 +142,10 @@ public final class SinkApplication {
         } finally {
             metrics.close();
         }
+    }
+
+    static boolean hasUnexpectedWorkerExit(List<SinkWorker> workers) {
+        return workers.stream().anyMatch(w -> !w.isAlive() && !w.isShutdownRequested());
     }
 
     static void registerShutdownHook(List<SinkWorker> workers, List<Thread> threads,
