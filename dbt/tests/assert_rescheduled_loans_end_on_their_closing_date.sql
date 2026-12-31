@@ -13,9 +13,6 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
--- A loan closed as rescheduled (602) must have no snapshot after its closing date.
--- Warns only: stg_m_loan is read after the fact is built, so a loan closed during a
--- run can show up here until the next build. The unit test guards the rule itself.
 {{ config(severity='warn') }}
 select
     f.source_id,

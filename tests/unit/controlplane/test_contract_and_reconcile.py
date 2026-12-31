@@ -79,7 +79,6 @@ def test_loan_compat_view_selects_every_contract_column(contract, script):
     selected = [c.strip() for c in body.split(",")]
     loan = contract.table("m_loan")
     assert set(selected) == set(loan.column_names)
-    # CREATE OR REPLACE VIEW can only append, so a column added later must stay last.
     assert selected[-1] == "closedon_date"
 
 

@@ -13,9 +13,6 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
--- Fineract always records a closing date when it closes a loan as rescheduled.
--- A missing value means the loan rows were loaded before closedon_date was
--- ingested and still need to be extracted again (see docs/cdc-ingestion.md).
 {{ config(severity='warn') }}
 
 select
