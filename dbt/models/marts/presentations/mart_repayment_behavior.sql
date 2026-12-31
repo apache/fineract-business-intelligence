@@ -154,17 +154,38 @@ due_amounts as (
         sum(coalesce(s.total_paid_late_derived, 0)) as paid_late_amount,
         count(
             case
-                when s.completed_derived and s.obligations_met_on_date < s.duedate then 1
+                when
+                    s.completed_derived
+                    and s.principal_writtenoff_derived = 0
+                    and s.interest_writtenoff_derived = 0
+                    and s.fee_charges_writtenoff_derived = 0
+                    and s.penalty_charges_writtenoff_derived = 0
+                    and s.obligations_met_on_date < s.duedate
+                then 1
             end
         ) as early_payment_count,
         count(
             case
-                when s.completed_derived and s.obligations_met_on_date = s.duedate then 1
+                when
+                    s.completed_derived
+                    and s.principal_writtenoff_derived = 0
+                    and s.interest_writtenoff_derived = 0
+                    and s.fee_charges_writtenoff_derived = 0
+                    and s.penalty_charges_writtenoff_derived = 0
+                    and s.obligations_met_on_date = s.duedate
+                then 1
             end
         ) as on_time_payment_count,
         count(
             case
-                when s.completed_derived and s.obligations_met_on_date > s.duedate then 1
+                when
+                    s.completed_derived
+                    and s.principal_writtenoff_derived = 0
+                    and s.interest_writtenoff_derived = 0
+                    and s.fee_charges_writtenoff_derived = 0
+                    and s.penalty_charges_writtenoff_derived = 0
+                    and s.obligations_met_on_date > s.duedate
+                then 1
             end
         ) as late_payment_count,
         count(case when s.is_re_aged then 1 end) as restructured_installment_count,
