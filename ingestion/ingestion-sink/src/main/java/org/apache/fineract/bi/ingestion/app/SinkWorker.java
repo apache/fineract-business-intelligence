@@ -113,6 +113,7 @@ public final class SinkWorker implements Runnable {
     private final Random random = new Random();
     private final List<ConsumerRecord<byte[], byte[]>> buffer = new ArrayList<>();
     private final Set<TopicPartition> held = new HashSet<>();
+    private volatile boolean shutdownRequested;
     private volatile boolean alive = true;
     private volatile boolean fatal;
     private volatile long failingSince;
@@ -146,6 +147,10 @@ public final class SinkWorker implements Runnable {
         return alive && !fatal;
     }
 
+    public boolean isShutdownRequested() {
+        return shutdownRequested;
+    }
+
     void enqueue(ConsumerRecord<byte[], byte[]> record) {
         buffer.add(record);
     }
@@ -172,6 +177,7 @@ public final class SinkWorker implements Runnable {
     }
 
     public void shutdown() {
+        shutdownRequested = true;
         running.set(false);
         Consumer<byte[], byte[]> c = consumer;
         if (c != null) {

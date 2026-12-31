@@ -82,6 +82,14 @@ public final class ProgressReporter {
     }
 
     public void flush() {
+        flush(false);
+    }
+
+    void flushAtShutdown() {
+        flush(true);
+    }
+
+    private void flush(boolean shuttingDown) {
         synchronized (flushLock) {
             Map<String, Progress> p;
             Map<String, Audit> a;
@@ -160,8 +168,16 @@ public final class ProgressReporter {
                 }
             } catch (SQLException | RuntimeException e) {
                 if (!committed) {
-                    LOG.warn("Progress flush failed; counters were restored for retry", e);
-                    restore(p, a);
+                    if (shuttingDown) {
+                        long rows = p.values().stream().mapToLong(v -> v.rows).sum();
+                        long events = a.values().stream().mapToLong(v -> v.consumed).sum();
+                        restore(p, a);
+                        LOG.error("Final progress flush failed; persistence not confirmed for {} progress rows and {} audit events",
+                                rows, events, e);
+                    } else {
+                        restore(p, a);
+                        LOG.warn("Progress flush failed; counters were restored for retry", e);
+                    }
                 } else {
                     LOG.warn("Progress flush failed after commit; counters were already saved", e);
                 }
