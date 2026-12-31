@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -61,6 +62,24 @@ def test_every_contract_table_is_a_dbt_source(contract):
     sources = (ROOT / "dbt" / "models" / "sources.yml").read_text(encoding="utf-8")
     for t in contract.tables:
         assert f"- name: {t.raw_table}" in sources, t.raw_table
+
+
+def test_a_change_of_loan_closing_date_is_tracked_as_history():
+    """A rescheduled loan's history ends on closedon_date, so a new value must restate it."""
+    tables = json.loads((ROOT / "contracts" / "fineract_tables.json").read_text(encoding="utf-8"))["tables"]
+    loan = next(t for t in tables if t["table_name"] == "m_loan")
+    assert "closedon_date" in [c["name"] for c in loan["columns"]]
+    assert "closedon_date" in loan["change_tracking"]["history_columns"]
+
+
+@pytest.mark.parametrize("script", ["bootstrap_source.sh", "bootstrap_fineract_source.sh"])
+def test_loan_compat_view_selects_every_contract_column(contract, script):
+    text = (ROOT / "scripts" / script).read_text(encoding="utf-8")
+    body = re.search(r"\.m_loan AS\s+SELECT(.*?)FROM public\.m_loan;", text, re.DOTALL).group(1)
+    selected = [c.strip() for c in body.split(",")]
+    loan = contract.table("m_loan")
+    assert set(selected) == set(loan.column_names)
+    assert selected[-1] == "closedon_date"
 
 
 def test_pii_columns_are_flagged(contract):

@@ -220,6 +220,23 @@ Copy `.env.example` to `.env`. Besides the database passwords it now needs `AIRF
 2. Run `bash scripts/bootstrap_source.sh` again to update the source views, then recreate `sink` if you use Kafka.
 3. Run the Python extractor, then `dbt build`. Products loaded by Kafka get their bucket with their next change or with a new initial snapshot. Until then their loans show the bucket `Current`.
 
+**Upgrading for the closing date of rescheduled loans.** The table contract has a new column, `m_loan.closedon_date`, and `dbt build` fails until the warehouse has it. A loan closed as rescheduled now leaves the daily snapshots after its closing date instead of after its planned maturity date. Loan rows loaded before the upgrade have no closing date until they are read again. Pause scheduled ingestion and dbt runs (without Airflow, stop the `extractor` service), and do not cut a source over to the other engine until you have finished. Then:
+
+1. Load the contract again and add the column (idempotent):
+   ```bash
+   printf '%s\n' '\set contract `cat /contracts/fineract_tables.json`' \
+     "SELECT meta.load_table_contract(:'contract'::jsonb);" 'SELECT meta.provision_raw_tables();' \
+     | docker compose exec -T warehouse sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+   ```
+2. Run `bash scripts/bootstrap_source.sh` again to update the source views. The script updates only the database named by `SOURCE_DB_NAME`, so update the views of every other registered source as well: a source whose view lacks the column fails at `m_loan`, and the tables after it are not loaded. If you use Kafka, rebuild the ingestion image and recreate `sink`: the image contains a copy of the contract, and an old sink does not load the new column (`docker compose --profile cdc up -d --build sink`). The Python extractor and Airflow read the contract from the checkout.
+3. Read the existing loan rows again:
+   - **Python engine:** `docker compose run --rm extractor python -m extractor.cli backfill --table m_loan`. An incremental run is not enough, because closed loans no longer change.
+   - **Kafka engine:** update the connectors, then take a new initial snapshot of each source with `python -m controlplane.cli bump-generation --source-id <id>` followed by `python -m controlplane.cli reconcile-connectors`. One reconcile run creates at most `FBI_RECONCILER_MAX_CREATES` connectors (default 5), so repeat it until every source has its new connector, and wait for the snapshots to finish.
+4. If a source has a shadow copy running, abort and restart the shadow and run the reconciliation gate again. A gate that passed before the upgrade did not compare the new column.
+5. Run `dbt build`. Every closed loan receives a closing date, not only rescheduled ones, so the history of all of them is rebuilt, without a full refresh.
+
+The dbt test `assert_rescheduled_loans_have_a_closing_date` warns while a rescheduled loan still has no closing date. Until then that loan keeps the previous behaviour and ends on its planned maturity date. If you set `snapshot_daily_retention_days`, the rebuilt history in `fact_loan_snapshot` and in the daily marts keeps only the daily rows that retention still allows.
+
 **Upgrading for the Pipeline Health dashboard.** `compose.yaml` requires `WAREHOUSE_MONITOR_PASSWORD` for both `warehouse` and `superset` (`WAREHOUSE_MONITOR_USER` defaults to `analytics_monitor`, and `SUPERSET_WAREHOUSE_MONITOR_URI` is derived automatically from `WAREHOUSE_MONITOR_USER`, `WAREHOUSE_MONITOR_PASSWORD`, and `WAREHOUSE_DB_NAME`). Because init scripts do not re-run on an existing warehouse volume, substitute your values for `WAREHOUSE_ADMIN_USER` (default `analytics_admin`), `WAREHOUSE_DB_NAME` (default `analytics`), and `WAREHOUSE_MONITOR_USER` (default `analytics_monitor`) if customized:
 
 1. Generate a hex password (avoids SQL quotes and URI-reserved characters) and add it to `.env`:
