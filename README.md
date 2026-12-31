@@ -44,6 +44,7 @@ This project reads data from one or many Apache Fineract PostgreSQL databases, t
 | **Python extractor** | `extractor/` | Scheduled extraction using keyset-paginated, watermark-based incremental reads |
 | **CDC ingestion** | `ingestion/`, `compose.yaml` (`cdc` profile) | Debezium, Kafka and a Java sink that stream changes (including deletes) into the warehouse in about a second |
 | **Control plane** | `controlplane/`, `airflow/` | Source registry, the Python/Kafka feature flag, connector reconciler, audit trail, Airflow DAGs |
+| **Example Airflow provider** | [`airflow_provider/`](airflow_provider/README.md) | Optional example that runs a Fineract job, such as COB, from Airflow and waits for the result |
 | **Analytics Warehouse** | `warehouse/` | PostgreSQL 18 with `raw`, `raw_shadow`, `staging`, `intermediate`, `analytics`, and `meta` schemas |
 | **dbt Transformations** | `dbt/` | Staging views, dimensional models, daily snapshot facts, and presentation marts |
 | **Apache Superset** | `docker/superset/` | Pre-bootstrapped dashboards with office-level row-level security (RLS) |
