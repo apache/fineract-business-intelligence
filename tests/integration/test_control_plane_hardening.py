@@ -264,6 +264,16 @@ def test_client_edits_that_do_not_touch_history_columns_are_not_logged(conn, sou
     assert change_log(conn, source)[-1] == ("client", 1, date(1900, 1, 1))
 
 
+def test_a_loan_closing_date_that_arrives_later_restates_the_loan_history(conn, source):
+    """Backfilling closedon_date into an existing 602 loan must rebuild its snapshots."""
+    assign(conn, source, "m_loan")
+    cols = ["id", "loan_status_id", "disbursedon_date", "closedon_date"]
+    row = {"id": 1, "loan_status_id": 602, "disbursedon_date": date(2025, 1, 1)}
+    apply_events(conn, source, "m_loan", cols, [{**row, "lsn": 1}])
+    apply_events(conn, source, "m_loan", cols, [{**row, "closedon_date": date(2025, 3, 3), "lsn": 2}])
+    assert change_log(conn, source)[-1] == ("loan", 1, date(2025, 1, 1))
+
+
 def _ready_for_cutover(conn, source, table="batch_job_instance", actor="alice", repo=None):
     repo = repo or OwnershipRepository(conn)
     repo.apply(source, [table], TransitionRequest(Action.ASSIGN, actor, "t", engine=Engine.PYTHON))

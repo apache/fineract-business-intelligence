@@ -105,7 +105,7 @@
       "primary_key": "id",
       "python_cursor": "last_modified_on_utc",
       "kafka_partitions": 24,
-      "change_tracking": {"entity": "loan", "key": "id", "date": "disbursedon_date", "history_columns": ["client_id", "product_id", "currency_code", "loan_status_id", "principal_amount", "principal_disbursed_derived", "total_expected_repayment_derived", "disbursedon_date", "maturedon_date", "expected_maturedon_date", "is_npa"]},
+      "change_tracking": {"entity": "loan", "key": "id", "date": "disbursedon_date", "history_columns": ["client_id", "product_id", "currency_code", "loan_status_id", "principal_amount", "principal_disbursed_derived", "total_expected_repayment_derived", "disbursedon_date", "maturedon_date", "expected_maturedon_date", "closedon_date", "is_npa"]},
       "columns": [
         {"name": "id", "type": "bigint"},
         {"name": "account_no", "type": "text"},
@@ -138,6 +138,7 @@
         {"name": "disbursedon_date", "type": "date"},
         {"name": "expected_maturedon_date", "type": "date"},
         {"name": "maturedon_date", "type": "date"},
+        {"name": "closedon_date", "type": "date"},
         {"name": "principal_disbursed_derived", "type": "numeric(19,6)"},
         {"name": "principal_repaid_derived", "type": "numeric(19,6)"},
         {"name": "principal_writtenoff_derived", "type": "numeric(19,6)"},

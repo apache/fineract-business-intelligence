@@ -52,6 +52,7 @@ select
     disbursedon_date,
     expected_maturedon_date,
     maturedon_date,
+    closedon_date,
     principal_disbursed_derived,
     principal_repaid_derived,
     principal_writtenoff_derived,

@@ -127,7 +127,8 @@ SELECT
     total_expected_repayment_derived, total_repayment_derived,
     total_writtenoff_derived, total_outstanding_derived,
     loan_counter, is_npa,
-    created_on_utc, last_modified_on_utc
+    created_on_utc, last_modified_on_utc,
+    closedon_date
 FROM public.m_loan;
 
 -- Support both Fineract schemas: some expose submitted_on_date while others

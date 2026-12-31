@@ -35,7 +35,9 @@ loan_base as (
         l.currency_code,
         l.disbursedon_date,
         case
-            when l.loan_status_id in (600, 601, 602) then coalesce(l.maturedon_date, current_date)
+            when l.loan_status_id in (600, 601) then coalesce(l.maturedon_date, current_date)
+            -- Fineract does not move maturedon_date when it closes a loan as rescheduled.
+            when l.loan_status_id = 602 then coalesce(l.closedon_date, l.maturedon_date, current_date)
             else current_date
         end as last_open_date,
         l.principal_disbursed_derived,
