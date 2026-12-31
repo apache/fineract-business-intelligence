@@ -58,6 +58,7 @@ This project reads data from one or many Apache Fineract PostgreSQL databases, t
 | **Portfolio Health** | Gross Loan Portfolio, active borrowers, PAR 30+ ratio, NPA ratio, disbursement & collection trends, office and product breakdown |
 | **Delinquency & PAR** | PAR buckets (30/60/90/NPA), delinquency trends over time, bucket migration analysis |
 | **Repayment Behavior** | Repayment schedule adherence, early/late payment patterns |
+| **Pipeline Health** (admin only) | Table freshness, ingestion status |
 
 ---
 
@@ -185,7 +186,7 @@ Every path below ends with a Postgres database holding Fineract-shaped `m_*` tab
 
 | Path | What it does | Best for | Platform |
 |---|---|---|---|
-| **[A — Full Fineract](#path-a--full-fineract-application)** | Clones `apache/fineract`, runs its own Postgres container and the real Fineract application (Flyway creates every table) | Testing against real Fineract business logic; the most realistic setup | Any (Docker) |
+| **[A — Full Fineract](#path-a--full-fineract-application)** | Clones `apache/fineract`, runs its own Postgres container and the real Fineract application (Liquibase creates every table) | Testing against real Fineract business logic; the most realistic setup | Any (Docker) |
 | **[B — Schema only](#path-b--schema-only-fastest)** (fastest) | Uses this project's own `fineract-db` container and a hand-written schema + seed data — no Fineract application involved | Fastest way to get a working BI stack; **this is the path CI runs on every push** | Any (Docker) |
 | **[C — Local Fineract dev server](#path-c--local-fineract-dev-server-windows-only)** | Uses this project's own `fineract-db` container, but runs the real Fineract application locally via Gradle (not Docker) | Iterating on Fineract itself while developing the BI pipeline | Windows only |
 
@@ -228,7 +229,7 @@ docker pull apache/fineract:latest
 docker tag apache/fineract:latest fineract:latest
 ```
 
-Start the Fineract application so that Flyway runs and creates all `m_*` tables:
+Start the Fineract application so that Liquibase runs and creates all `m_*` tables:
 
 ```bash
 docker compose -f docker-compose-postgresql.yml up -d fineract
@@ -248,11 +249,12 @@ You should see 100+ tables (`m_loan`, `m_client`, `m_office`, etc.). Return to t
 
 #### Path B — Schema only (fastest)
 
-This project ships its own `fineract-db` service (defined in `compose.yaml`) plus a hand-written SQL schema that mirrors the real Fineract tables the extractor reads. No separate Fineract checkout, no JVM, no Flyway.
+This project ships its own `fineract-db` service (defined in `compose.yaml`) plus a hand-written SQL schema that mirrors the real Fineract tables the extractor reads. No separate Fineract checkout, no JVM, no Liquibase.
 
-Start the container:
+Create the Docker network (skip if it already exists), then start the container:
 
 ```bash
+docker network create fineract_default
 docker compose up -d fineract-db
 ```
 
@@ -280,6 +282,7 @@ Prerequisites:
 - PowerShell available on `PATH`
 
 ```bash
+docker network create fineract_default
 docker compose up -d fineract-db
 bash scripts/bootstrap_fineract_source.sh
 ```
@@ -365,7 +368,7 @@ Navigate to `http://localhost:8088` and log in:
 | North Branch Manager | `north_manager` | `north_manager_dev_only` | North Branch only |
 | South Branch Manager | `south_manager` | `south_manager_dev_only` | South Branch only |
 
-Go to **Dashboards** and open one of the three pre-built dashboards: **Portfolio Health**, **Delinquency & PAR**, or **Repayment Behavior**.
+Go to **Dashboards** and open one of the three pre-built dashboards: **Portfolio Health**, **Delinquency & PAR**, or **Repayment Behavior**. The admin user also sees **Pipeline Health**.
 
 Portfolio Health and Delinquency & PAR require one **Currency** selection for all
 charts, including trends. The first visible currency is selected on initial load
