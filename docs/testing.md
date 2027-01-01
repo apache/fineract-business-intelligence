@@ -260,7 +260,7 @@ Checks that every direct Python dependency carries a recognized license category
 python scripts/check_licenses.py
 ```
 
-The script checks installed direct dependencies and exits `0` as long as no `RESTRICTED` (GPL/Copyleft) licenses are found. It prints `[WARN] UNKNOWN` for packages whose metadata does not self-report a recognized license string (e.g., `pytest 9.1.1`). Verify those manually at [https://www.apache.org/legal/resolved.html](https://www.apache.org/legal/resolved.html).
+The script checks installed direct dependencies and exits `0` as long as no `RESTRICTED` (GPL/Copyleft) licenses are found. It prints `[WARN] UNKNOWN` for packages whose metadata does not self-report a recognized license string. Verify those manually at [https://www.apache.org/legal/resolved.html](https://www.apache.org/legal/resolved.html).
 
 This check runs in a **separate** `license-check.yml` workflow, not in `ci.yml`.
 

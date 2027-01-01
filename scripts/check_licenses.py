@@ -125,6 +125,14 @@ def _classify(license_text: str) -> str:
     return "UNKNOWN"
 
 
+def _classify_expression(expression: str) -> str:
+    statuses = {_classify(part) for part in re.split(r"\s+AND\s+", expression, flags=re.IGNORECASE)}
+    for status in ("RESTRICTED", "UNKNOWN"):
+        if status in statuses:
+            return status
+    return "SAFE"
+
+
 def _scan_direct_deps(direct_dep_names: frozenset[str]) -> list[dict]:
     results: list[dict] = []
     for dist in importlib.metadata.distributions():
@@ -135,15 +143,16 @@ def _scan_direct_deps(direct_dep_names: frozenset[str]) -> list[dict]:
         if _normalize(name) not in direct_dep_names:
             continue
         version: str = meta["Version"] or "unknown"
-        license_str = (
-            _license_from_classifiers(meta) or (meta["License"] or "")
+        expression = (meta.get("License-Expression") or "").strip()
+        license_str = expression or (
+            _license_from_classifiers(meta) or (meta.get("License") or "")
         ).strip() or "UNKNOWN"
         results.append(
             {
                 "package": name,
                 "version": version,
                 "license": license_str,
-                "classification": _classify(license_str),
+                "classification": _classify_expression(expression) if expression else _classify(license_str),
             }
         )
     return sorted(results, key=lambda r: r["package"].lower())
